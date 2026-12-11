@@ -4,6 +4,7 @@ import type { Derived } from '../../state/derive';
 import { adapter, follow, get, loadCatalog, set, useStore, type ParsedCompose, type WizState } from '../../state/store';
 import { Badge, Icon, Seg, Sym, glyphPath, memLabel, st, type IconName } from '../../design/ui';
 import { imgRef, openUrl } from '../../state/actions';
+import { Codigo2FA, Falta2FA } from '../servidor/Codigo2FA';
 
 /* ---------- Apertura ---------- */
 const blank = (): WizState => ({ step: 1, source: 'catalog', app: null, compose: '', parsed: null, image: '', cport: '80', name: '', port: '', access: 'lan', restart: 'always', memLimit: 'none', initKey: '', jobId: null, job: null, submitErr: null });
@@ -164,24 +165,28 @@ function next() {
     const port = used[sp.defaultPort] ? freePort(used, sp.defaultPort + 1) : sp.defaultPort;
     setWiz({ step: 2, initKey: key, name, port: String(port), access: sp.id === 'vaultwarden' && s.snap?.tailscale.running ? 'tailscale' : 'lan', memLimit: 'none', submitErr: null });
   } else if (w.step === 2) setWiz({ step: 3, submitErr: null });
-  else if (w.step === 3) void submit();
+  else if (w.step === 3) { if (w.source !== 'compose') void submit(); }
   else { set({ wiz: null, svcTab: 'containers' }); }
 }
 
-async function submit() {
+async function submit(code?: string) {
   const w = get().wiz; if (!w) return;
   const sp = spec(w); if (!sp) return;
+  let job;
   try {
-    const job = await adapter().deploy({
+    job = await adapter().deploy({
       source: w.source, app: w.app || undefined, image: w.source === 'image' ? sp.image : undefined, compose: w.source === 'compose' ? w.compose : undefined,
       name: w.name, port: parseInt(w.port, 10) || 0, cport: sp.cport, extraPorts: sp.extraPorts, access: w.access, restart: w.restart,
-      memLimitMB: w.memLimit === 'none' ? null : parseInt(w.memLimit, 10), env: [], dirs: sp.dirs,
+      memLimitMB: w.memLimit === 'none' ? null : parseInt(w.memLimit, 10), env: [], dirs: sp.dirs, ...(code ? { code } : {}),
     });
-    setWiz({ step: 4, jobId: job.id, job, submitErr: null });
-    await follow(job.id, (j) => setWiz({ job: j }));
   } catch (e) {
+    if (code) throw e;
     setWiz({ submitErr: e instanceof Error ? e.message : String(e) });
+    return;
   }
+  setWiz({ step: 4, jobId: job.id, job, submitErr: null });
+  try { await follow(job.id, (j) => setWiz({ job: j })); }
+  catch (e) { setWiz({ submitErr: e instanceof Error ? e.message : String(e) }); }
 }
 
 /* ---------- Vista ---------- */
@@ -338,6 +343,14 @@ export function Wizard({ d }: { d: Derived }) {
                 </div>
                 {sp.note && <div className="banner setup"><Icon name="info" /><div><span>{sp.note}</span></div></div>}
                 {w.submitErr && <div className="banner err"><Icon name="x" /><div><b>El servidor rechazó el despliegue</b><span>{w.submitErr}</span></div></div>}
+                {w.source === 'compose' && (
+                  <div>
+                    <p className="f-msg" style={{ marginTop: 0 }}>Un archivo Compose puede dar a sus contenedores acceso completo al servidor, así que desplegarlo exige el código de la verificación en dos pasos.</p>
+                    {s.totp
+                      ? <Codigo2FA submitLabel="Desplegar" onSubmit={(c) => submit(c)} onCancel={() => setWiz({ step: 2, submitErr: null })} disabled={nErr ? 'Corrige antes los problemas de la revisión.' : undefined} autoFocus={false} />
+                      : <Falta2FA what="Desplegar con Docker Compose" />}
+                  </div>
+                )}
                 <details className="det"><summary>Ver la configuración equivalente en docker-compose</summary><pre className="code mono">{yaml(w, sp)}</pre></details>
               </>
             )}
@@ -373,7 +386,7 @@ export function Wizard({ d }: { d: Derived }) {
             {(done || failed) && <button className="btn btn-quiet" onClick={() => openWizard()}>Desplegar otro</button>}
             <span className="note">{footNote}</span>
             {w.step === 1 && <button className="btn" onClick={close}>Cancelar</button>}
-            <button className="btn btn-primary" onClick={() => (failed ? set({ wiz: null }) : next())} disabled={nextDisabled}>{nextLabel}</button>
+            {!(w.step === 3 && w.source === 'compose') && <button className="btn btn-primary" onClick={() => (failed ? set({ wiz: null }) : next())} disabled={nextDisabled}>{nextLabel}</button>}
           </div>
         </div>
       </div>

@@ -674,6 +674,12 @@ func (a *App) Handler(web fs.FS) http.Handler {
 			fail(w, 400, err.Error())
 			return
 		}
+		if s.Source == "compose" {
+			if err := a.Auth.VerifyCode(userOf(r), s.Code); err != nil {
+				fail(w, 403, err.Error())
+				return
+			}
+		}
 		j, err := a.Deploy(userOf(r), s)
 		if err != nil {
 			fail(w, 400, err.Error())
@@ -758,10 +764,20 @@ func (a *App) Handler(web fs.FS) http.Handler {
 
 	/* Ajustes y automatizaciones */
 	auth("PUT /api/config", func(w http.ResponseWriter, r *http.Request) {
-		var p PublicConfig
-		if err := readJSON(r, &p); err != nil {
+		var b struct {
+			PublicConfig
+			Code string `json:"code"`
+		}
+		if err := readJSON(r, &b); err != nil {
 			fail(w, 400, err.Error())
 			return
+		}
+		p := b.PublicConfig
+		if path.Clean(p.DataRoot) != path.Clean(a.Cfg.Get().DataRoot) {
+			if err := a.Auth.VerifyCode(userOf(r), b.Code); err != nil {
+				fail(w, 403, err.Error())
+				return
+			}
 		}
 		if err := a.Cfg.Update(p); err != nil {
 			fail(w, 400, err.Error())
@@ -770,6 +786,27 @@ func (a *App) Handler(web fs.FS) http.Handler {
 		a.Log(userOf(r), "Ajustes", "Configuración guardada", nil, "")
 		a.refreshPC()
 		a.Refresh("slow")
+		writeJSON(w, 200, a.Snapshot())
+	})
+	auth("PUT /api/access/nets", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Nets []string `json:"nets"`
+			Code string   `json:"code"`
+		}
+		if err := readJSON(r, &b); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if err := a.Auth.VerifyCode(userOf(r), b.Code); err != nil {
+			fail(w, 403, err.Error())
+			return
+		}
+		err := a.Cfg.SetAllowNets(b.Nets, clientIP(r))
+		a.Log(userOf(r), "Seguridad", "Redes con acceso al panel", err, strings.Join(b.Nets, ", "))
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
 		writeJSON(w, 200, a.Snapshot())
 	})
 	/* Automatizaciones */
@@ -876,8 +913,8 @@ func translateImgErr(err error) string {
 func (a *App) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
-		if ip == nil || !a.Cfg.Allowed(ip) {
-			http.Error(w, "Umbral solo es accesible desde la red local y Tailscale.", http.StatusForbidden)
+		if ip == nil || !a.Cfg.Allowed(ip) || a.dockerNet.contains(ip) {
+			http.Error(w, "Umbral solo es accesible desde las redes permitidas y Tailscale.", http.StatusForbidden)
 			return
 		}
 		h := w.Header()

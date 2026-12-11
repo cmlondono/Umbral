@@ -250,7 +250,7 @@ export interface Snapshot {
   config: Config;
   jobs: Job[];
   internet: boolean | null;
-  panel: { version: string; memMB: number; uptimeSec: number; dataDir: string; port: number };
+  panel: { version: string; memMB: number; uptimeSec: number; dataDir: string; port: number; allowNets: string[]; lan: string };
   notify: NotifyView;
   avail: AvailView[];
   incidents: Incident[];
@@ -337,6 +337,7 @@ export interface DeploySpec {
   memLimitMB: number | null;
   env: { k: string; v?: string; secret?: boolean }[];
   dirs: { name: string; path: string }[];
+  code?: string;
 }
 
 export interface ApiError { error: string }

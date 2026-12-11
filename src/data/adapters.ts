@@ -58,7 +58,8 @@ export interface Adapter {
   checkPc(): Promise<Snapshot>;
   scanNetwork(): Promise<Snapshot>;
   updateDevice(mac: string, name: string, pinned: boolean): Promise<Snapshot>;
-  saveConfig(c: Config): Promise<Snapshot>;
+  saveConfig(c: Config, code?: string): Promise<Snapshot>;
+  setAllowNets(nets: string[], code: string): Promise<Snapshot>;
   saveRule(rule: Rule): Promise<{ id: string; hook: HookURLs | null; state: Snapshot }>;
   setRuleEnabled(id: string, enabled: boolean): Promise<Snapshot>;
   deleteRule(id: string): Promise<Snapshot>;
@@ -158,7 +159,8 @@ export const httpAdapter: Adapter = {
   checkPc: () => call('POST', '/api/pc/check', {}),
   scanNetwork: () => call('POST', '/api/network/scan', {}),
   updateDevice: (mac, name, pinned) => call('PUT', '/api/network/devices/' + encodeURIComponent(mac), { name, pinned }),
-  saveConfig: (c) => call('PUT', '/api/config', c),
+  saveConfig: (c, code) => call('PUT', '/api/config', code ? { ...c, code } : c),
+  setAllowNets: (nets, code) => call('PUT', '/api/access/nets', { nets, code }),
   saveRule: (rule) => (rule.id ? call('PUT', '/api/automations/' + encodeURIComponent(rule.id), rule) : call('POST', '/api/automations', rule)),
   setRuleEnabled: (id, enabled) => call('POST', `/api/automations/${encodeURIComponent(id)}/enabled`, { enabled }),
   deleteRule: (id) => call('POST', `/api/automations/${encodeURIComponent(id)}/delete`, { confirm: true }),

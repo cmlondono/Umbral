@@ -198,13 +198,19 @@ Escribe los resultados en `/var/lib/umbral-helper`, una carpeta de root que Umbr
 - La petición solo dice qué disco (nombre, número de serie y tamaño) y si usarlo o formatearlo. Caduca a los 5 minutos.
 - El ayudante no se fía de ella: vuelve a detectar el disco y repite las comprobaciones. Solo actúa sobre discos USB sin nada montado fuera de `/mnt` o `/media`, y que no formen parte de LVM, RAID, un volumen cifrado o la memoria de intercambio. Para formatear, nada puede estar montado.
 - No lleva aislamiento de montajes, porque el disco tiene que quedar montado para todo el sistema.
+- La petición se abre con `O_NOFOLLOW` y se comprueba sobre el archivo ya abierto (normal y de como mucho 4 KB), así que no se puede cambiar por un enlace entre la comprobación y la lectura.
 - La API exige `confirm: true` y el código del doble factor, que tiene que estar activado. La copia completa lanzada desde el panel también pide el código; las automatizaciones no.
 
 ## Seguridad
 
-- **Acceso**: solo desde las redes de `allowNets` (red local, Tailscale y el propio equipo).
+- **Acceso**: solo desde las redes de `allowNets`, que se editan en Ajustes › Seguridad con el código del doble factor.
+  - `lan` es la red del servidor, leída de su ruta por defecto. Las instalaciones nuevas empiezan con `lan`, Tailscale y el propio servidor; una lista guardada antes se conserva tal cual.
+  - El panel avisa de las redes que abarcan más que la del servidor (10/8, 172.16/12, 192.168/16), porque incluyen otras VLAN como la de invitados o la de IoT.
+  - No se puede guardar una lista que deje fuera a quien la guarda.
+  - El propio servidor (loopback) siempre entra: por ahí llega `tailscale serve`.
+  - Los contenedores de Docker nunca entran, aunque su red esté en la lista: las subredes de las redes de Docker se leen de su API en cada lectura de Docker y se rechazan.
 - **Usuarios**: se crean por terminal, nunca desde la web.
-- **Contraseñas**: PBKDF2-SHA256 con 600.000 iteraciones y al menos 10 caracteres. Tras 5 fallos desde un mismo equipo, bloqueo de 15 minutos.
+- **Contraseñas**: PBKDF2-SHA256 con 600.000 iteraciones y al menos 10 caracteres. Tras 5 fallos desde un mismo equipo **o contra un mismo usuario**, bloqueo de 15 minutos. Cada intento se cuenta al empezar, antes de calcular el hash, así que lanzar intentos en paralelo no da más oportunidades; pedir el código del doble factor tras una contraseña correcta no cuenta como fallo. El contador se reinicia tras 15 minutos sin intentos.
 - **Verificación en dos pasos (TOTP, RFC 6238)**:
   - se activa desde la cuenta, con la contraseña y un código de confirmación;
   - un código no se acepta dos veces;
@@ -214,6 +220,12 @@ Escribe los resultados en `/var/lib/umbral-helper`, una carpeta de root que Umbr
 - **Sesión**: cookie aleatoria `HttpOnly` y `SameSite=Strict`, de 12 horas o 30 días. En disco solo se guarda su hash.
 - **Peticiones**: las que cambian algo exigen la cabecera `X-Umbral`; las destructivas, además, `confirm: true`. Cabeceras CSP estrictas, `X-Frame-Options: DENY` y `no-referrer`.
 - **Sin órdenes libres**: las acciones son una lista cerrada y validada.
+- **Acciones que equivalen a root**, que piden el código del doble factor (tiene que estar activado):
+  - desplegar con Docker Compose, porque el archivo puede dar a sus contenedores acceso completo al servidor;
+  - cambiar la carpeta de datos de los despliegues;
+  - cambiar las redes con acceso;
+  - preparar el disco de copias y la copia completa de Nextcloud.
+- **Carpeta de datos**: no puede ser `/` ni estar dentro de `/bin`, `/boot`, `/dev`, `/etc`, `/lib*`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/tmp`, `/usr` ni `/var`, tampoco a través de enlaces simbólicos. Solo se comprueba al cambiarla, así que guardar otros ajustes no falla con una carpeta antigua. Al desplegar, cada carpeta que se monta en el contenedor se resuelve y tiene que seguir dentro de la carpeta de datos.
 - **Secretos** (avisos, router y despliegues): en `/var/lib/umbral/secrets`, con permisos 0600. El panel solo sabe si existen.
 - **systemd**:
   - usuario propio, sin privilegios, y como mucho 128 MB de memoria;
@@ -221,7 +233,7 @@ Escribe los resultados en `/var/lib/umbral-helper`, una carpeta de root que Umbr
 
 **Límites conocidos:**
 - En la red local va por HTTP sin cifrar. Se recomienda publicarlo con HTTPS en Tailscale desde Acceso remoto.
-- El grupo `docker` equivale en la práctica a acceso de administrador.
+- El grupo `docker` equivale en la práctica a acceso de administrador. Por eso las acciones que lo aprovechan piden el doble factor; un despliegue desde el catálogo o desde una imagen solo monta carpetas dentro de la carpeta de datos y no puede pedir privilegios.
 
 ## Lo que todavía no hace
 

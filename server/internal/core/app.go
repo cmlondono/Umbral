@@ -30,6 +30,7 @@ type App struct {
 	Avail     *Avail
 	Sys       *sysMon
 	Router    *Router
+	dockerNet dockerNetFilter
 	CPU       *CPUWatch
 
 	mu        sync.RWMutex
@@ -295,6 +296,9 @@ func (a *App) refreshDocker(ctx context.Context, withStats bool) {
 		return
 	}
 	imgs, _ := a.Docker.Images(ctx, cs)
+	if ns, err := a.Docker.Subnets(ctx); err == nil {
+		a.dockerNet.set(ns)
+	}
 	a.mu.RLock()
 	prev := map[string]Container{}
 	for _, c := range a.docker.Containers {
@@ -462,6 +466,10 @@ func (a *App) Snapshot() Snapshot {
 	defer a.mu.RUnlock()
 	s := Snapshot{At: time.Now(), Server: a.server, Metrics: a.metrics, MetricsErr: a.metricErr, Docker: a.docker, Nextcloud: a.nextcloud,
 		PC: a.pc, Tailscale: a.tailscale, Network: netst, Updates: a.updates, Config: a.Cfg.Public(), Jobs: []JobView{}, Automations: rules, Runs: runs, Internet: a.internet, Panel: panelInfo(a.started, a.DataDir, a.Cfg.Get().Listen)}
+	s.Panel.AllowNets = a.Cfg.Get().AllowNets
+	if n := serverLAN(); n != nil {
+		s.Panel.LAN = n.String()
+	}
 	s.History = append([]HistoryItem{}, a.history...)
 	s.Notify, s.Avail, s.Incidents, s.System, s.Router, s.CPU = nv, av, inc, sys, rt, cpu
 	for _, j := range a.jobs {
@@ -504,11 +512,13 @@ func internetUp() bool {
 }
 
 type PanelInfo struct {
-	Version   string `json:"version"`
-	MemMB     int    `json:"memMB"`
-	UptimeSec int64  `json:"uptimeSec"`
-	DataDir   string `json:"dataDir"`
-	Port      int    `json:"port"` // puerto local del panel (para publicarlo en Tailscale)
+	Version   string   `json:"version"`
+	MemMB     int      `json:"memMB"`
+	UptimeSec int64    `json:"uptimeSec"`
+	DataDir   string   `json:"dataDir"`
+	AllowNets []string `json:"allowNets"`
+	LAN       string   `json:"lan"`
+	Port      int      `json:"port"` // puerto local del panel (para publicarlo en Tailscale)
 }
 
 // Version la fija la compilación de las versiones publicadas (-ldflags "-X ...core.Version=v1.2.3").

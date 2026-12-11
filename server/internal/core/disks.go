@@ -431,17 +431,13 @@ var reJobID = regexp.MustCompile(`^[0-9a-f]{12}$`)
 // preparar un disco. Lee la petición, la borra y deja el resultado en outDir.
 func RunDiskHelper(dataDir, outDir string) error {
 	reqPath := filepath.Join(dataDir, diskReqName)
-	st, err := os.Lstat(reqPath)
-	if err != nil {
-		return nil // no hay petición
+	if _, err := os.Lstat(reqPath); err != nil {
+		return nil
 	}
 	defer os.Remove(reqPath)
-	if !st.Mode().IsRegular() || st.Size() > 4096 {
-		return errors.New("la petición no es válida")
-	}
-	b, err := os.ReadFile(reqPath)
+	b, err := readRequestFile(reqPath, 4096)
 	if err != nil {
-		return err
+		return errors.New("la petición no es válida")
 	}
 	var req diskRequest
 	if err := json.Unmarshal(b, &req); err != nil || !reJobID.MatchString(req.ID) {

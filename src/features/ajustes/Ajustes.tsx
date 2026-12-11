@@ -9,6 +9,8 @@ import { DobleFactor } from './DobleFactor';
 import { Avisos } from './Avisos';
 import { Accesos } from './Accesos';
 import { RouterSettings } from './RouterConfig';
+import { RedesAcceso } from './RedesAcceso';
+import { Codigo2FA, Falta2FA } from '../servidor/Codigo2FA';
 
 const TABS: [SetTab, string][] = [['ui', 'Interfaz'], ['devices', 'Dispositivos registrados'], ['integrations', 'Integraciones'], ['notify', 'Avisos'], ['security', 'Seguridad y acceso'], ['pending', 'Configuración pendiente'], ['about', 'Información del sistema']];
 
@@ -88,17 +90,26 @@ function useConfigForm(d: Derived) {
   const [f, setF] = useState<Config>(d.s.config);
   const [err, setErr] = useState('');
   const [saving, setSaving] = useState(false);
+  const [asking, setAsking] = useState(false);
   const dirty = JSON.stringify(f) !== JSON.stringify(d.s.config);
-  const save = async () => {
+  const needCode = f.dataRoot !== d.s.config.dataRoot;
+  const save = async (code?: string) => {
+    if (needCode && !code) { setAsking(true); return; }
     setSaving(true); setErr('');
     try {
-      const snap = await adapter().saveConfig(f);
+      const snap = await adapter().saveConfig(f, code);
       set({ snap, lastOk: Date.now(), online: true });
       setF(snap.config);
-    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+      setAsking(false);
+    } catch (e) {
+      setSaving(false);
+      if (code) throw e;
+      setErr(e instanceof Error ? e.message : String(e));
+      return;
+    }
     setSaving(false);
   };
-  return { f, setF, err, saving, dirty, save, reset: () => { setF(d.s.config); setErr(''); } };
+  return { f, setF, err, saving, dirty, save, asking, setAsking, needCode, reset: () => { setF(d.s.config); setErr(''); setAsking(false); } };
 }
 
 function Field({ id, label, value, onChange, placeholder, msg, mono, inputMode }: { id: string; label: string; value: string; onChange: (v: string) => void; placeholder?: string; msg?: string; mono?: boolean; inputMode?: 'numeric' }) {
@@ -110,6 +121,15 @@ function Field({ id, label, value, onChange, placeholder, msg, mono, inputMode }
 }
 
 function SaveBar({ form, d }: { form: ReturnType<typeof useConfigForm>; d: Derived }) {
+  const { totp } = useStore();
+  if (form.asking && form.needCode) {
+    return (
+      <div className="pb" style={{ borderTop: '1px solid var(--line)' }}>
+        <p className="f-msg" style={{ marginTop: 0 }}>Cambiar la carpeta de datos decide qué carpetas del servidor reciben los contenedores, así que exige el código de la verificación en dos pasos.</p>
+        {totp ? <Codigo2FA submitLabel="Guardar cambios" onSubmit={(c) => form.save(c)} onCancel={() => form.setAsking(false)} /> : <Falta2FA what="Cambiar la carpeta de datos" />}
+      </div>
+    );
+  }
   return (
     <div className="setrow" style={{ borderTop: '1px solid var(--line)' }}>
       <div className="grow">{form.err ? <span className="f-msg bad">{form.err}</span> : <span className="sub">{form.dirty ? 'Hay cambios sin guardar.' : 'Se guarda en el servidor y se aplica al momento.'}</span>}</div>
@@ -204,9 +224,9 @@ function Integraciones({ d }: { d: Derived }) {
 function Seguridad({ d }: { d: Derived }) {
   const { user } = useStore();
   const rows: { k: string; v: string; badge?: StateInfo; btn?: { label: string; run: () => void; cls?: string } }[] = [
-    { k: 'Acceso permitido desde', v: 'Red local y Tailscale. El servidor rechaza cualquier otra dirección: el panel no se publica en Internet.', badge: st('ok', 'Restringido') },
+    { k: 'Acceso permitido desde', v: 'Las redes de la lista de abajo. El servidor rechaza cualquier otra dirección y a los contenedores de Docker: el panel no se publica en Internet.', badge: st('ok', 'Restringido') },
     { k: 'Sesión', v: 'Iniciada como ' + user + '. La contraseña se guarda en el servidor como hash PBKDF2; el navegador solo tiene una cookie de sesión.', btn: { label: 'Cerrar sesión', run: () => void logout(), cls: 'btn btn-sm' } },
-    { k: 'Intentos fallidos', v: 'Tras 5 contraseñas incorrectas desde un mismo equipo, el acceso se bloquea 15 minutos.', badge: st('ok', 'Activo') },
+    { k: 'Intentos fallidos', v: 'Tras 5 intentos incorrectos desde un mismo equipo o contra un mismo usuario, el acceso se bloquea 15 minutos.', badge: st('ok', 'Activo') },
     { k: 'Usuarios', v: 'Se crean y se borran en el servidor, por SSH: sudo -u umbral umbral usuario crear <nombre> -datos /var/lib/umbral. Así nadie puede crear cuentas desde la red.' },
     { k: 'Contraseñas y claves', v: 'Los secretos de los despliegues se generan y se guardan en el servidor. Este panel nunca los muestra ni los almacena en el navegador.' },
   ];
@@ -222,6 +242,7 @@ function Seguridad({ d }: { d: Derived }) {
         </div>
       ))}
     </Panel>
+    <RedesAcceso d={d} />
     <Accesos />
     </>
   );

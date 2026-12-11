@@ -43,6 +43,7 @@ type sessionRecord struct {
 type failRecord struct {
 	n     int
 	until time.Time
+	last  time.Time
 }
 
 // Auth guarda usuarios con PBKDF2-SHA256 y sesiones por token aleatorio.
@@ -162,15 +163,44 @@ var ErrLocked = errors.New("locked")
 // Login devuelve el token de sesión. key identifica al cliente (IP) para el
 // bloqueo tras varios intentos fallidos.
 func (a *Auth) Login(key, user, password, code string, remember bool) (token string, ttl time.Duration, wait time.Duration, err error) {
+	keys := []string{"ip:" + key, "user:" + user}
 	a.mu.Lock()
-	f := a.fails[key]
-	if f != nil && time.Now().Before(f.until) {
-		a.mu.Unlock()
-		return "", 0, time.Until(f.until), ErrLocked
+	now := time.Now()
+	for _, k := range keys {
+		if f := a.fails[k]; f != nil && now.Before(f.until) {
+			a.mu.Unlock()
+			return "", 0, time.Until(f.until), ErrLocked
+		}
+	}
+	reached := false
+	for _, k := range keys {
+		f := a.fails[k]
+		if f == nil || now.Sub(f.last) > lockFor {
+			f = &failRecord{}
+			a.fails[k] = f
+		}
+		f.n++
+		f.last = now
+		if f.n >= maxFails {
+			f.until = now.Add(lockFor)
+			reached = true
+		}
 	}
 	a.syncLocked()
 	rec, ok := a.users[user]
 	a.mu.Unlock()
+	release := func() {
+		a.mu.Lock()
+		for _, k := range keys {
+			if f := a.fails[k]; f != nil && f.n > 0 {
+				f.n--
+				if f.n < maxFails {
+					f.until = time.Time{}
+				}
+			}
+		}
+		a.mu.Unlock()
+	}
 
 	// Se calcula el hash aunque el usuario no exista, para no revelar qué usuarios hay.
 	salt, _ := hex.DecodeString(rec.Salt)
@@ -184,7 +214,7 @@ func (a *Auth) Login(key, user, password, code string, remember bool) (token str
 	codeOK := true
 	if passOK && rec.TOTP != "" {
 		if strings.TrimSpace(code) == "" {
-			// La contraseña es buena: se pide el código sin contarlo como fallo.
+			release()
 			return "", 0, 0, ErrNeedCode
 		}
 		a.mu.Lock()
@@ -192,18 +222,7 @@ func (a *Auth) Login(key, user, password, code string, remember bool) (token str
 		a.mu.Unlock()
 	}
 	if !passOK || !codeOK {
-		a.mu.Lock()
-		if f == nil || time.Now().After(f.until) && f.n >= maxFails {
-			f = &failRecord{}
-			a.fails[key] = f
-		}
-		f.n++
-		if f.n >= maxFails {
-			f.until = time.Now().Add(lockFor)
-		}
-		left := maxFails - f.n
-		a.mu.Unlock()
-		if left <= 0 {
+		if reached {
 			return "", 0, lockFor, ErrLocked
 		}
 		if passOK {
@@ -212,7 +231,9 @@ func (a *Auth) Login(key, user, password, code string, remember bool) (token str
 		return "", 0, 0, errors.New("Usuario o contraseña incorrectos.")
 	}
 	a.mu.Lock()
-	delete(a.fails, key)
+	for _, k := range keys {
+		delete(a.fails, k)
+	}
 	a.mu.Unlock()
 	token, ttl = a.NewSession(user, remember)
 	return token, ttl, 0, nil

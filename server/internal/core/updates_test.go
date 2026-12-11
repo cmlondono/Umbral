@@ -271,11 +271,9 @@ func testApp(t *testing.T, f *fakeDocker) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := a.Cfg.Public()
-	p.DataRoot = t.TempDir()
-	if err := a.Cfg.Update(p); err != nil {
-		t.Fatal(err)
-	}
+	a.Cfg.mu.Lock()
+	a.Cfg.cfg.DataRoot = t.TempDir()
+	a.Cfg.mu.Unlock()
 	a.Docker = fakeDockerClient(strings.TrimPrefix(srv.URL, "http://"))
 	reload(t, a)
 	return a

@@ -87,6 +87,7 @@ type DeploySpec struct {
 	Restart    string    `json:"restart"`
 	MemLimitMB *int      `json:"memLimitMB"`
 	Dirs       []DataDir `json:"dirs"`
+	Code       string    `json:"code,omitempty"`
 }
 
 var (
@@ -217,6 +218,10 @@ func (a *App) Deploy(user string, s DeploySpec) (*Job, error) {
 				p := filepath.Join(base, d.Name)
 				if err := os.MkdirAll(p, 0o750); err != nil {
 					a.deployFailed(user, j, s, fmt.Errorf("no se pudo crear %s: %v", p, err))
+					return
+				}
+				if err := safeBind(cfg.DataRoot, p); err != nil {
+					a.deployFailed(user, j, s, err)
 					return
 				}
 				binds = append(binds, p+":"+d.Path)

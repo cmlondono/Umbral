@@ -120,7 +120,7 @@ const snap: Snapshot = {
     { target: 'app:nextcloud', from: minsAgo(3 * 1440 + 200), to: minsAgo(3 * 1440 + 182) },
     { target: 'nextcloud', from: minsAgo(3 * 1440 + 199), to: minsAgo(3 * 1440 + 185) },
   ],
-  panel: { version: '1.2.0', memMB: 14, uptimeSec: 3600 * 5, dataDir: '/var/lib/umbral', port: 8420 },
+  panel: { version: '1.2.0', memMB: 14, uptimeSec: 3600 * 5, dataDir: '/var/lib/umbral', port: 8420, allowNets: ['127.0.0.0/8', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'], lan: '192.168.1.0/24' },
 };
 if (q.has('mantenimiento')) Object.assign(snap.nextcloud, { httpStatus: 503, maintenance: true });
 
@@ -229,6 +229,11 @@ export const fixtureAdapter: Adapter = {
     );
     return S();
   }),
+  setAllowNets: (nets, code) => guard(() => {
+    need2fa(code);
+    snap.panel = { ...snap.panel, allowNets: nets };
+    return S();
+  }),
   setSchedule: (mac, windows) => guard(() => {
     if (!snap.router.caps.block) throw new ApiError('El usuario del router no tiene permiso para cambiar el cortafuegos.', 502);
     const sc = { ...snap.router.schedules };
@@ -284,9 +289,9 @@ export const fixtureAdapter: Adapter = {
   }, 'Descargada.')),
   backupDatabase: (container) => guard(() => ({ path: '/srv/umbral/copias/' + container + '-db-20261027-120000.sql.gz', sizeKB: 2310, database: container + '-db' })),
   removeImages: (items) => guard(() => { snap.docker.images = snap.docker.images.filter((i) => !items.some((x) => x.id === i.id)); return snap; }),
-  deploy: (spec) => guard(() => startJob('deploy', spec.name, ['Descargando ' + (spec.image || spec.app), 'Creando /srv/umbral/' + spec.name, 'Creando el contenedor ' + spec.name, 'Comprobando que responde'], () => {
+  deploy: (spec) => guard(() => { if (spec.source === 'compose') need2fa(spec.code || ''); return startJob('deploy', spec.name, ['Descargando ' + (spec.image || spec.app), 'Creando /srv/umbral/' + spec.name, 'Creando el contenedor ' + spec.name, 'Comprobando que responde'], () => {
     snap.docker.containers.push(ctr({ name: spec.name, image: spec.image || catalog.find((a) => a.id === spec.app)?.image || 'imagen', ports: [spec.port + '→' + spec.cport + '/tcp'], url: 'http://192.168.1.10:' + spec.port }));
-  }, spec.name + ' está en marcha y responde en http://192.168.1.10:' + spec.port + '.')),
+  }, spec.name + ' está en marcha y responde en http://192.168.1.10:' + spec.port + '.'); }),
   checkUpdates: () => guard(S),
   applyUpdate: (name) => guard(() => { const u = snap.updates.items.find((i) => i.container === name)!; u.state = 'updating'; return startJob('update', name, ['Descargando', 'Deteniendo los auxiliares', 'Recreando', 'Comprobando', 'Recreando los auxiliares'], () => { u.state = 'updated'; u.previousImageId = 'sha256:abc'; u.siblings?.forEach((s) => { s.behind = false; }); }, name + ' ya usa la versión nueva.'); }),
   alignUpdate: (name) => guard(() => { const u = snap.updates.items.find((i) => i.container === name)!; u.state = 'updating'; return startJob('align', name, ['Comprobando la versión local', 'Recreando los auxiliares'], () => { snap.updates.items = snap.updates.items.filter((i) => i !== u); }, 'Todo el grupo de ' + name + ' usa ya la misma versión.'); }),
@@ -296,7 +301,8 @@ export const fixtureAdapter: Adapter = {
   checkPc: () => guard(S),
   updateDevice: (mac, name, pinned) => guard(() => { const v = snap.network.devices.find((x) => x.mac === mac)!; v.custom = name; v.pinned = pinned; v.name = name || v.name; return snap; }),
   scanNetwork: () => guard(() => { snap.network.lastScan = now(); return snap; }),
-  saveConfig: (c) => guard(() => {
+  saveConfig: (c, code) => guard(() => {
+    if (c.dataRoot !== snap.config.dataRoot) need2fa(code || '');
     if (c.pc.mac && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(c.pc.mac)) throw new ApiError('La dirección MAC del PC no es válida. Usa el formato 3C:7C:3F:A1:52:0E.', 400);
     snap.config = { ...c, pc: { ...c.pc, mac: c.pc.mac.toUpperCase() } };
     Object.assign(snap.pc, { configured: !!(c.pc.ip && c.pc.mac), name: c.pc.name, ip: c.pc.ip, mac: c.pc.mac.toUpperCase(), state: c.pc.ip ? 'off' : 'unknown', lastSeen: minsAgo(1028) });

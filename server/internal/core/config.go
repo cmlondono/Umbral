@@ -75,7 +75,7 @@ func defaultConfig() Config {
 		Listen:       ":8420",
 		DockerSocket: "/var/run/docker.sock",
 		// Red local, Tailscale y el propio equipo. Nada más puede abrir el panel.
-		AllowNets:    []string{"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fd7a:115c:a1e0::/48"},
+		AllowNets:    []string{"127.0.0.0/8", "::1/128", lanNetToken, "100.64.0.0/10", "fd7a:115c:a1e0::/48"},
 		ServerName:   host,
 		PC:           PCConfig{CheckPort: 3389},
 		DataRoot:     "/srv/umbral",
@@ -89,6 +89,7 @@ type ConfigStore struct {
 	path string
 	cfg  Config
 	nets []*net.IPNet
+	lan  bool
 }
 
 func LoadConfig(dataDir string) (*ConfigStore, error) {
@@ -113,14 +114,11 @@ func LoadConfig(dataDir string) (*ConfigStore, error) {
 }
 
 func (cs *ConfigStore) parseNets() error {
-	cs.nets = nil
-	for _, s := range cs.cfg.AllowNets {
-		_, n, err := net.ParseCIDR(strings.TrimSpace(s))
-		if err != nil {
-			return errors.New("allowNets contiene una red no válida: " + s)
-		}
-		cs.nets = append(cs.nets, n)
+	nets, lan, err := parseAllowNets(cs.cfg.AllowNets)
+	if err != nil {
+		return errors.New("allowNets: " + err.Error())
 	}
+	cs.nets, cs.lan = nets, lan
 	return nil
 }
 
@@ -145,12 +143,7 @@ func (cs *ConfigStore) Public() PublicConfig {
 func (cs *ConfigStore) Allowed(ip net.IP) bool {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
-	for _, n := range cs.nets {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return netsAllow(cs.nets, cs.lan, ip)
 }
 
 // Update aplica los cambios editables desde Ajustes, tras validarlos.
@@ -193,15 +186,17 @@ func (cs *ConfigStore) Update(p PublicConfig) error {
 	if err := ValidCopyDir(p.BackupCopyDir); err != nil {
 		return err
 	}
-	if !filepath.IsAbs(p.DataRoot) {
-		return errors.New("La carpeta de datos debe ser una ruta absoluta, como /srv/umbral.")
+	if path.Clean(p.DataRoot) != path.Clean(cs.Get().DataRoot) {
+		if err := SafeDataRoot(p.DataRoot); err != nil {
+			return err
+		}
 	}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	c := &cs.cfg
 	c.ServerName, c.PC, c.Nextcloud, c.RemoteTool = strings.TrimSpace(p.ServerName), p.PC, p.Nextcloud, p.RemoteTool
 	c.PC.MAC = strings.ToUpper(c.PC.MAC)
-	c.SSHUser, c.DataRoot, c.ScanMinutes, c.Router = p.SSHUser, filepath.Clean(p.DataRoot), p.ScanMinutes, p.Router
+	c.SSHUser, c.DataRoot, c.ScanMinutes, c.Router = p.SSHUser, path.Clean(p.DataRoot), p.ScanMinutes, p.Router
 	c.NCBackupKeep, c.NCBackupMaint = p.NCBackupKeep, p.NCBackupMaint
 	c.BackupCopyDir = ""
 	if p.BackupCopyDir != "" {
