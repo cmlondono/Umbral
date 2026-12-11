@@ -121,6 +121,10 @@ type NetDevice struct {
 	LastSeen   time.Time `json:"lastSeen"`
 	Registered *string   `json:"registered"`
 	Blocked    bool      `json:"blocked"` // sin Internet por una regla del router
+	// Del router, si deja leer sus clientes Wi-Fi: el equipo está asociado ahora.
+	Link   string `json:"link,omitempty"` // "wifi"
+	Band   string `json:"band,omitempty"`
+	Signal *int   `json:"signal,omitempty"`
 }
 
 type NetworkState struct {
@@ -137,9 +141,12 @@ type Scanner struct {
 	state NetworkState
 	file  jsonFile[map[string]*NetDevice]
 	oui   *ouiDB
-	// Del router (si tiene integración): nombres DHCP y equipos bloqueados.
-	routerNames map[string]string
-	blocked     map[string]bool
+	// Los que respondieron al último escaneo ARP.
+	arp map[string]bool
+	// Del router (si tiene integración): nombres, IP, clientes Wi-Fi y
+	// equipos bloqueados.
+	rt      RouterData
+	blocked map[string]bool
 }
 
 func NewScanner(path, dataDir string) *Scanner {
@@ -248,11 +255,18 @@ func (s *Scanner) Scan(cfg Config) error {
 	if gw != nil {
 		s.state.Gateway = gw.String()
 	}
-	s.rebuildLocked(cfg, present)
+	s.arp = map[string]bool{}
+	for mac := range present {
+		s.arp[mac] = true
+	}
+	s.rebuildLocked(cfg)
 	return nil
 }
 
-func (s *Scanner) rebuildLocked(cfg Config, present map[string]arpEntry) {
+// rebuildLocked rehace la lista: en línea es haber respondido al último
+// escaneo o, si el router lo dice, estar asociado ahora a su Wi-Fi (los
+// móviles en reposo a menudo no responden al ARP).
+func (s *Scanner) rebuildLocked(cfg Config) {
 	devs := make([]NetDevice, 0, len(s.known))
 	srvMAC := ""
 	if ifc, err := net.InterfaceByName(s.state.Iface); err == nil {
@@ -263,9 +277,11 @@ func (s *Scanner) rebuildLocked(cfg Config, present map[string]arpEntry) {
 		if d.Custom != "" {
 			c.Name = d.Custom
 		}
-		_, c.Online = present[mac]
-		if present == nil {
-			c.Online = false
+		w, wifi := s.rt.Wifi[mac]
+		c.Online = s.arp[mac] || wifi
+		c.Link, c.Band, c.Signal = "", "", nil
+		if wifi {
+			c.Link, c.Band, c.Signal = "wifi", w.Band, w.Signal
 		}
 		c.Registered = nil
 		if mac == srvMAC {
@@ -281,8 +297,8 @@ func (s *Scanner) rebuildLocked(cfg Config, present map[string]arpEntry) {
 				c.Name = cfg.PC.Name
 			}
 		}
-		if c.Name == "" && s.routerNames[mac] != "" {
-			c.Name = s.routerNames[mac]
+		if c.Name == "" && s.rt.Names[mac] != "" {
+			c.Name = s.rt.Names[mac]
 		}
 		c.Blocked = s.blocked[mac]
 		if isRandomMAC(mac) && c.Vendor == "" {
@@ -294,21 +310,44 @@ func (s *Scanner) rebuildLocked(cfg Config, present map[string]arpEntry) {
 	s.state.Devices = devs
 }
 
-// SetRouter recibe del router los nombres DHCP y los equipos bloqueados.
-func (s *Scanner) SetRouter(cfg Config, names map[string]string, blocked []string) {
+// SetRouter recibe lo que sabe el router. Un equipo asociado a su Wi-Fi que
+// el escaneo aún no conoce se añade a la lista con la IP y el nombre que da
+// el router.
+func (s *Scanner) SetRouter(cfg Config, d RouterData) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.routerNames, s.blocked = names, map[string]bool{}
-	for _, m := range blocked {
+	s.blocked = map[string]bool{}
+	for _, m := range d.Blocked {
 		s.blocked[strings.ToUpper(m)] = true
 	}
-	present := map[string]arpEntry{}
-	for _, x := range s.state.Devices {
-		if x.Online {
-			present[x.MAC] = arpEntry{}
+	now, added := time.Now(), false
+	_, subnet, _ := net.ParseCIDR(s.state.Subnet)
+	// Solo cuentan los clientes Wi-Fi de esta red: una Wi-Fi de invitados usa
+	// otra subred. Sin IP conocida, solo si el escaneo ya conocía el equipo.
+	wifi := map[string]WifiClient{}
+	for mac, w := range d.Wifi {
+		ip := net.ParseIP(d.IPs[mac])
+		k := s.known[mac]
+		if ip != nil && (subnet == nil || !subnet.Contains(ip)) || ip == nil && k == nil {
+			continue
+		}
+		if k == nil {
+			k = &NetDevice{MAC: mac, FirstSeen: now}
+			s.known[mac] = k
+			added = true
+		}
+		wifi[mac] = w
+		k.LastSeen = now
+		if ip != nil && !s.arp[mac] {
+			k.IP = ip.String()
 		}
 	}
-	s.rebuildLocked(cfg, present)
+	d.Wifi = wifi
+	s.rt = d
+	if added {
+		_ = s.file.Save(s.known)
+	}
+	s.rebuildLocked(cfg)
 }
 
 // UpdateDevice guarda el nombre que el usuario pone a un dispositivo (vacío
@@ -326,13 +365,7 @@ func (s *Scanner) UpdateDevice(cfg Config, mac, name string, pinned bool) error 
 	}
 	d.Custom, d.Pinned = name, pinned
 	_ = s.file.Save(s.known)
-	present := map[string]arpEntry{}
-	for _, x := range s.state.Devices {
-		if x.Online {
-			present[x.MAC] = arpEntry{}
-		}
-	}
-	s.rebuildLocked(cfg, present)
+	s.rebuildLocked(cfg)
 	return nil
 }
 

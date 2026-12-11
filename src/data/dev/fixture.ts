@@ -93,7 +93,7 @@ const snap: Snapshot = {
       ] },
     ],
   },
-  router: { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, checkedAt: null, hasPassword: false },
+  router: { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, wifi: false, wifiClients: 0, caps: { block: false, reboot: false }, checkedAt: null, hasPassword: false },
   system: {
     helperInstalled: true, requested: null,
     smart: { at: minsAgo(80), available: true, disks: [
@@ -209,8 +209,17 @@ export const fixtureAdapter: Adapter = {
   applyMajor: (name) => guard(() => { throw new ApiError('En el servidor simulado no se actualiza ' + name + '.', 409); }),
   backupNextcloud: (code) => guard(() => { need2fa(code); const id = 'nc' + Date.now(); const j: Job = { id, kind: 'ncfiles', target: 'nextcloud', state: 'running', progress: 0, message: '', steps: ['Comprobando el disco externo', 'Copia de la base de datos', 'Copiando la base de datos al disco externo', 'Copiando los archivos de Nextcloud', 'Guardando la instantánea'].map((label) => ({ label, state: 'pending' })), result: null } as unknown as Job; jobs.set(id, j);
     let k = 0; const tick = () => { if (k > 0) j.steps[k - 1].state = 'done'; if (k < j.steps.length) { j.steps[k].state = 'running'; k++; setTimeout(tick, 700); } else { j.state = 'done'; j.message = 'Copia completa en el disco externo.'; ncSnaps.unshift({ name: '20261028-120000', at: now(), ok: true, error: '', files: 12, transferredMB: 64, totalMB: 212064, seconds: 4, maintenance: false, exists: true }); } }; tick(); return j; }),
-  testRouter: (c, password) => guard(() => { if (!password && !snap.router.hasPassword) throw new ApiError('Falta la contraseña del router.', 502); if (!c.url.startsWith('http')) throw new ApiError('El router no responde en ' + c.url + '.', 502); return { model: c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: 86400 * 3, hostname: 'router' }; }),
-  saveRouter: (c, password) => guard(() => { snap.config.router = c; snap.router = c.kind ? { configured: true, kind: c.kind, connected: true, error: '', info: { model: c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: 86400 * 3, hostname: 'router' }, blocked: [], leases: 7, checkedAt: now(), hasPassword: password !== undefined ? !!password : snap.router.hasPassword } : { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, checkedAt: null, hasPassword: false }; return S(); }),
+  // En el simulador, el usuario «root» (o «admin» en MikroTik) puede todo; cualquier otro es de solo lectura.
+  detectRouter: () => guard(() => ({ gateway: snap.network.gateway, kind: 'openwrt' as const, url: 'https://' + snap.network.gateway, insecure: true })),
+  testRouter: (c, password) => guard(() => { if (!password && !snap.router.hasPassword) throw new ApiError('Falta la contraseña del router.', 502); if (!c.url.startsWith('http')) throw new ApiError('El router no responde en ' + c.url + '.', 502); const full = c.user === 'root' || c.user === 'admin'; return { model: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: full ? 86400 * 3 : 0, hostname: 'router', leases: 7, wifi: 3, caps: { block: full, reboot: full } }; }),
+  saveRouter: (c, password) => guard(() => {
+    snap.config.router = c;
+    const full = c.user === 'root' || c.user === 'admin';
+    const wifi: Record<string, { band: string; signal: number }> = { 'DA:A1:19:5E:22:B0': { band: '5 GHz', signal: -52 }, '44:00:49:9B:31:C7': { band: '2,4 GHz', signal: -67 }, '5E:22:B0:DA:A1:19': { band: '5 GHz', signal: -58 } };
+    snap.router = c.kind ? { configured: true, kind: c.kind, connected: true, error: '', info: { model: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: full ? 86400 * 3 : 0, hostname: 'router' }, blocked: [], leases: 7, wifi: true, wifiClients: 3, caps: { block: full, reboot: full }, checkedAt: now(), hasPassword: password !== undefined ? !!password : snap.router.hasPassword } : { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, wifi: false, wifiClients: 0, caps: { block: false, reboot: false }, checkedAt: null, hasPassword: false };
+    snap.network.devices = snap.network.devices.map((d) => { const w = c.kind ? wifi[d.mac] : undefined; const { link: _l, band: _b, signal: _s, ...rest } = d; return w ? { ...rest, link: 'wifi' as const, band: w.band, signal: w.signal, online: true } : rest; });
+    return S();
+  }),
   routerOp: (op, mac) => guard(() => { if (op === 'block' && mac) snap.router.blocked = [...snap.router.blocked, mac]; if (op === 'unblock') snap.router.blocked = snap.router.blocked.filter((m) => m !== mac); snap.network.devices = snap.network.devices.map((d) => ({ ...d, blocked: snap.router.blocked.includes(d.mac) })); return S(); }),
   publish: (port, local) => guard(() => { snap.tailscale.serve = [...snap.tailscale.serve.filter((e) => e.port !== port), { port, local, target: 'http://127.0.0.1:' + local, url: 'https://' + snap.tailscale.self!.dnsName + (port === 443 ? '' : ':' + port) }]; return S(); }),
   unpublish: (port) => guard(() => { snap.tailscale.serve = snap.tailscale.serve.filter((e) => e.port !== port); return S(); }),

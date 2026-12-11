@@ -296,6 +296,15 @@ func (a *App) Handler(web fs.FS) http.Handler {
 		RouterConfig
 		Password *string `json:"password"`
 	}
+	auth("GET /api/router/detect", func(w http.ResponseWriter, r *http.Request) {
+		gw := a.Net.State().Gateway
+		if gw == "" {
+			if _, ip := defaultRoute(); ip != nil {
+				gw = ip.String()
+			}
+		}
+		writeJSON(w, 200, DetectRouter(gw))
+	})
 	auth("POST /api/router/test", func(w http.ResponseWriter, r *http.Request) {
 		var b routerBody
 		if err := readJSON(r, &b); err != nil {
@@ -359,8 +368,7 @@ func (a *App) Handler(web fs.FS) http.Handler {
 			fail(w, 502, err.Error())
 			return
 		}
-		rs := a.Router.State()
-		a.Net.SetRouter(a.Cfg.Get(), a.Router.Names(), rs.Blocked)
+		a.Net.SetRouter(a.Cfg.Get(), a.Router.Data())
 		writeJSON(w, 200, a.Snapshot())
 	})
 

@@ -22,9 +22,12 @@ import (
  * operaciones; hoy hay dos:
  *  - OpenWrt, por ubus (JSON-RPC en /ubus, el mismo que usa LuCI);
  *  - MikroTik RouterOS 7, por su API REST (/rest).
- * Lo que da al panel: modelo y versión, los nombres que el router conoce por
- * DHCP, bloquear o desbloquear el acceso a Internet de un equipo por su MAC y
- * reiniciar el router. La contraseña vive en secrets/router.json. */
+ * Lo que da al panel: modelo y versión, los equipos que el router conoce (DHCP
+ * y, en OpenWrt, también los de IP fija), quién está conectado por Wi-Fi con
+ * su banda y señal, bloquear o desbloquear el acceso a Internet de un equipo
+ * por su MAC y reiniciar el router. Lo que el usuario del router no tenga
+ * permiso para hacer no se ofrece: basta un usuario de solo lectura para ver
+ * los equipos. La contraseña vive en secrets/router.json. */
 
 type RouterInfo struct {
 	Model    string `json:"model"`
@@ -39,9 +42,25 @@ type RouterLease struct {
 	Name string `json:"name"`
 }
 
+// WifiClient es un equipo asociado ahora mismo a una red Wi-Fi del router.
+type WifiClient struct {
+	MAC    string `json:"mac"`
+	Band   string `json:"band"`   // «2,4 GHz», «5 GHz», «6 GHz» o vacío
+	Signal *int   `json:"signal"` // dBm
+}
+
+// RouterCaps: lo que el usuario del router puede hacer además de leer.
+type RouterCaps struct {
+	Block  bool `json:"block"`
+	Reboot bool `json:"reboot"`
+}
+
 type routerDriver interface {
 	Info(ctx context.Context) (RouterInfo, error)
 	Leases(ctx context.Context) ([]RouterLease, error)
+	// Wifi devuelve los clientes asociados; error si el router no deja leerlos.
+	Wifi(ctx context.Context) ([]WifiClient, error)
+	Caps(ctx context.Context) RouterCaps
 	Blocked(ctx context.Context) ([]string, error)
 	Block(ctx context.Context, mac string) error
 	Unblock(ctx context.Context, mac string) error
@@ -49,15 +68,26 @@ type routerDriver interface {
 }
 
 type RouterState struct {
-	Configured bool        `json:"configured"`
-	Kind       string      `json:"kind"`
-	Connected  bool        `json:"connected"`
-	Error      string      `json:"error"`
-	Info       *RouterInfo `json:"info"`
-	Blocked    []string    `json:"blocked"`
-	Leases     int         `json:"leases"`
-	CheckedAt  *time.Time  `json:"checkedAt"`
-	HasPass    bool        `json:"hasPassword"`
+	Configured  bool        `json:"configured"`
+	Kind        string      `json:"kind"`
+	Connected   bool        `json:"connected"`
+	Error       string      `json:"error"`
+	Info        *RouterInfo `json:"info"`
+	Blocked     []string    `json:"blocked"`
+	Leases      int         `json:"leases"`
+	Wifi        bool        `json:"wifi"` // el router deja leer sus clientes Wi-Fi
+	WifiClients int         `json:"wifiClients"`
+	Caps        RouterCaps  `json:"caps"`
+	CheckedAt   *time.Time  `json:"checkedAt"`
+	HasPass     bool        `json:"hasPassword"`
+}
+
+// RouterData es lo que el escaneo de la red toma del router.
+type RouterData struct {
+	Names   map[string]string     // MAC → nombre
+	IPs     map[string]string     // MAC → IP
+	Wifi    map[string]WifiClient // MAC → cliente Wi-Fi
+	Blocked []string
 }
 
 var RouterKinds = map[string]string{"openwrt": "OpenWrt", "mikrotik": "MikroTik RouterOS 7"}
@@ -67,15 +97,15 @@ type routerSecret struct {
 }
 
 type Router struct {
-	mu    sync.Mutex
-	st    RouterState
-	sec   routerSecret
-	f     jsonFile[routerSecret]
-	names map[string]string
+	mu   sync.Mutex
+	st   RouterState
+	sec  routerSecret
+	f    jsonFile[routerSecret]
+	data RouterData
 }
 
 func newRouter(dataDir string) *Router {
-	r := &Router{st: RouterState{Blocked: []string{}}, names: map[string]string{}}
+	r := &Router{st: RouterState{Blocked: []string{}}}
 	r.f.path = filepath.Join(dataDir, "secrets", "router.json")
 	_ = r.f.Load(&r.sec)
 	return r
@@ -100,14 +130,14 @@ func (r *Router) State() RouterState {
 	return s
 }
 
-func (r *Router) Names() map[string]string {
+// Data devuelve lo último leído del router (los mapas no se modifican después:
+// Refresh los sustituye enteros).
+func (r *Router) Data() RouterData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make(map[string]string, len(r.names))
-	for k, v := range r.names {
-		out[k] = v
-	}
-	return out
+	d := r.data
+	d.Blocked = append([]string{}, r.st.Blocked...)
+	return d
 }
 
 func (r *Router) driver(c RouterConfig) (routerDriver, error) {
@@ -139,7 +169,7 @@ func (r *Router) driver(c RouterConfig) (routerDriver, error) {
 func (r *Router) Refresh(c RouterConfig) {
 	now := time.Now()
 	st := RouterState{Configured: c.Kind != "", Kind: c.Kind, Blocked: []string{}, CheckedAt: &now}
-	names := map[string]string{}
+	data := RouterData{Names: map[string]string{}, IPs: map[string]string{}, Wifi: map[string]WifiClient{}}
 	if c.Kind != "" {
 		if d, err := r.driver(c); err != nil {
 			st.Error = err.Error()
@@ -148,17 +178,30 @@ func (r *Router) Refresh(c RouterConfig) {
 			info, err := d.Info(ctx)
 			if err == nil {
 				st.Connected, st.Info = true, &info
+				// Cada lectura es independiente: un usuario de solo lectura puede
+				// no tener permiso para alguna y el resto sigue sirviendo.
 				if ls, e := d.Leases(ctx); e == nil {
 					st.Leases = len(ls)
 					for _, l := range ls {
+						mac := strings.ToUpper(l.MAC)
 						if l.Name != "" && l.Name != "*" {
-							names[strings.ToUpper(l.MAC)] = l.Name
+							data.Names[mac] = l.Name
 						}
+						if l.IP != "" {
+							data.IPs[mac] = l.IP
+						}
+					}
+				}
+				if ws, e := d.Wifi(ctx); e == nil {
+					st.Wifi, st.WifiClients = true, len(ws)
+					for _, w := range ws {
+						data.Wifi[strings.ToUpper(w.MAC)] = w
 					}
 				}
 				if b, e := d.Blocked(ctx); e == nil {
 					st.Blocked = b
 				}
+				st.Caps = d.Caps(ctx)
 			} else {
 				st.Error = err.Error()
 			}
@@ -166,23 +209,43 @@ func (r *Router) Refresh(c RouterConfig) {
 		}
 	}
 	r.mu.Lock()
-	r.st, r.names = st, names
+	r.st, r.data = st, data
 	r.mu.Unlock()
 }
 
+// RouterTest: lo que se ve al probar una configuración, para que el panel
+// diga qué podrá hacer Umbral con ese usuario antes de guardarla.
+type RouterTest struct {
+	RouterInfo
+	Leases int        `json:"leases"` // -1 si no deja leerlos
+	Wifi   int        `json:"wifi"`   // -1 si no deja leerlos
+	Caps   RouterCaps `json:"caps"`
+}
+
 // Test prueba una configuración antes de guardarla.
-func (r *Router) Test(c RouterConfig, pass *string) (RouterInfo, error) {
+func (r *Router) Test(c RouterConfig, pass *string) (RouterTest, error) {
 	tmp := &Router{sec: r.sec}
 	if pass != nil {
 		tmp.sec.Password = *pass
 	}
 	d, err := tmp.driver(c)
 	if err != nil {
-		return RouterInfo{}, err
+		return RouterTest{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return d.Info(ctx)
+	info, err := d.Info(ctx)
+	if err != nil {
+		return RouterTest{}, err
+	}
+	t := RouterTest{RouterInfo: info, Leases: -1, Wifi: -1, Caps: d.Caps(ctx)}
+	if ls, e := d.Leases(ctx); e == nil {
+		t.Leases = len(ls)
+	}
+	if ws, e := d.Wifi(ctx); e == nil {
+		t.Wifi = len(ws)
+	}
+	return t, nil
 }
 
 func (r *Router) Do(c RouterConfig, op, mac string) error {
@@ -192,8 +255,12 @@ func (r *Router) Do(c RouterConfig, op, mac string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	caps := d.Caps(ctx)
 	switch op {
 	case "block", "unblock":
+		if !caps.Block {
+			return errors.New("El usuario del router no tiene permiso para cambiar el cortafuegos.")
+		}
 		hw, err := net.ParseMAC(mac)
 		if err != nil {
 			return errors.New("MAC no válida.")
@@ -213,6 +280,9 @@ func (r *Router) Do(c RouterConfig, op, mac string) error {
 		}
 		return err
 	case "reboot":
+		if !caps.Reboot {
+			return errors.New("El usuario del router no tiene permiso para reiniciarlo.")
+		}
 		return d.Reboot(ctx)
 	}
 	return errors.New("Operación desconocida.")
@@ -233,6 +303,73 @@ func ValidRouter(c RouterConfig) error {
 		return errors.New("Falta el usuario del router.")
 	}
 	return nil
+}
+
+// RouterDetect es lo que se encuentra en la puerta de enlace.
+type RouterDetect struct {
+	Gateway  string `json:"gateway"`
+	Kind     string `json:"kind"` // vacío si no tiene una API que Umbral sepa usar
+	URL      string `json:"url"`
+	Insecure bool   `json:"insecure"` // usa un certificado propio
+}
+
+// DetectRouter mira si la puerta de enlace responde como OpenWrt (ubus) o
+// como MikroTik (REST), primero por HTTPS y después por HTTP. Solo pregunta
+// a la puerta de enlace y sin credenciales.
+func DetectRouter(gateway string) RouterDetect {
+	out := RouterDetect{Gateway: gateway}
+	if net.ParseIP(gateway) == nil {
+		return out
+	}
+	host := gateway
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	strict := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	loose := &http.Client{Timeout: 4 * time.Second, CheckRedirect: strict.CheckRedirect,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	for _, base := range []string{"https://" + host, "http://" + host} {
+		hc, insecure := strict, false
+		if strings.HasPrefix(base, "https") {
+			// Se prueba con el certificado verificado; si no es de confianza,
+			// se repite aceptándolo y se avisa.
+			res, err := strict.Get(base + "/")
+			if err != nil {
+				if !strings.Contains(err.Error(), "certificate") && !strings.Contains(err.Error(), "x509") {
+					continue
+				}
+				hc, insecure = loose, true
+			} else {
+				res.Body.Close()
+			}
+		}
+		if kind := probeRouter(hc, base); kind != "" {
+			out.Kind, out.URL, out.Insecure = kind, base, insecure
+			return out
+		}
+	}
+	return out
+}
+
+func probeRouter(hc *http.Client, base string) string {
+	body := `{"jsonrpc":"2.0","id":1,"method":"call","params":["` + ubusNull + `","session","access",{}]}`
+	if res, err := hc.Post(base+"/ubus", "application/json", strings.NewReader(body)); err == nil {
+		var r struct {
+			JSONRPC string `json:"jsonrpc"`
+		}
+		_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&r)
+		res.Body.Close()
+		if r.JSONRPC == "2.0" {
+			return "openwrt"
+		}
+	}
+	if res, err := hc.Get(base + "/rest/system/resource"); err == nil {
+		res.Body.Close()
+		if res.StatusCode == 401 && strings.HasPrefix(res.Header.Get("WWW-Authenticate"), "Basic") {
+			return "mikrotik"
+		}
+	}
+	return ""
 }
 
 func netErr(base string, err error) error {
@@ -300,18 +437,37 @@ func (o *openwrt) call(ctx context.Context, obj, method string, args any, out an
 	var code int
 	_ = json.Unmarshal(r.Result[0], &code)
 	if code != 0 {
-		switch code {
-		case 6:
-			return errors.New("Permiso denegado en el router: usa el usuario root o uno con acceso completo.")
-		case 4:
-			return fmt.Errorf("El router no tiene %s.%s (instala luci-mod-rpc).", obj, method)
-		}
-		return fmt.Errorf("El router devolvió el código %d en %s.%s.", code, obj, method)
+		return &ubusError{code: code, obj: obj, method: method}
 	}
 	if out != nil && len(r.Result) > 1 {
 		return json.Unmarshal(r.Result[1], out)
 	}
 	return nil
+}
+
+// ubusError es un código de estado de ubus distinto de 0.
+type ubusError struct {
+	code        int
+	obj, method string
+}
+
+func (e *ubusError) Error() string {
+	switch e.code {
+	case 6:
+		return fmt.Sprintf("El usuario del router no tiene permiso para %s.%s.", e.obj, e.method)
+	case 4:
+		if e.obj == "luci-rpc" {
+			return fmt.Sprintf("El router no tiene %s.%s (instala luci-mod-rpc).", e.obj, e.method)
+		}
+		return fmt.Sprintf("El router no tiene %s.%s.", e.obj, e.method)
+	}
+	return fmt.Sprintf("El router devolvió el código %d en %s.%s.", e.code, e.obj, e.method)
+}
+
+// ubusMissing: sin permiso o sin ese método; el resto del router sí responde.
+func ubusMissing(err error) bool {
+	var u *ubusError
+	return errors.As(err, &u) && (u.code == 6 || u.code == 4)
 }
 
 func (o *openwrt) login(ctx context.Context) error {
@@ -320,7 +476,7 @@ func (o *openwrt) login(ctx context.Context) error {
 	}
 	err := o.call(ctx, "session", "login", map[string]string{"username": o.user, "password": o.pass}, &r)
 	if err != nil {
-		if strings.HasPrefix(err.Error(), "Permiso denegado") {
+		if ubusMissing(err) {
 			return errors.New("Usuario o contraseña del router incorrectos.")
 		}
 		return err
@@ -338,7 +494,9 @@ func (o *openwrt) Info(ctx context.Context) (RouterInfo, error) {
 		Hostname string
 		Release  struct{ Description string }
 	}
-	if err := o.call(ctx, "system", "board", nil, &b); err != nil {
+	// Sin permiso para system.board el router sigue conectado (la sesión ya
+	// se abrió): solo falta el modelo.
+	if err := o.call(ctx, "system", "board", nil, &b); err != nil && !ubusMissing(err) {
 		return RouterInfo{}, err
 	}
 	var i struct{ Uptime int64 }
@@ -346,20 +504,152 @@ func (o *openwrt) Info(ctx context.Context) (RouterInfo, error) {
 	return RouterInfo{Model: b.Model, Firmware: b.Release.Description, Uptime: i.Uptime, Hostname: b.Hostname}, nil
 }
 
+// Leases junta las concesiones DHCP con las pistas de LuCI (getHostHints),
+// que también conocen los equipos con IP fija. Basta con que una funcione.
 func (o *openwrt) Leases(ctx context.Context) ([]RouterLease, error) {
 	var r struct {
 		Leases []struct {
 			Hostname, Macaddr, Ipaddr string
 		} `json:"dhcp_leases"`
 	}
-	if err := o.call(ctx, "luci-rpc", "getDHCPLeases", nil, &r); err != nil {
-		return nil, err
+	errL := o.call(ctx, "luci-rpc", "getDHCPLeases", nil, &r)
+	var hints map[string]struct {
+		Name    string   `json:"name"`
+		IPAddrs []string `json:"ipaddrs"`
 	}
-	out := make([]RouterLease, 0, len(r.Leases))
+	errH := o.call(ctx, "luci-rpc", "getHostHints", nil, &hints)
+	if errL != nil && errH != nil {
+		return nil, errL
+	}
+	byMAC := map[string]*RouterLease{}
+	var order []string
+	add := func(mac, ip, name string) {
+		hw, err := net.ParseMAC(mac)
+		if err != nil {
+			return
+		}
+		mac = strings.ToUpper(hw.String())
+		l := byMAC[mac]
+		if l == nil {
+			l = &RouterLease{MAC: mac}
+			byMAC[mac] = l
+			order = append(order, mac)
+		}
+		if l.IP == "" {
+			l.IP = ip
+		}
+		if l.Name == "" && name != "*" {
+			l.Name = name
+		}
+	}
 	for _, l := range r.Leases {
-		out = append(out, RouterLease{MAC: strings.ToUpper(l.Macaddr), IP: l.Ipaddr, Name: l.Hostname})
+		add(l.Macaddr, l.Ipaddr, l.Hostname)
+	}
+	for mac, h := range hints {
+		ip := ""
+		if len(h.IPAddrs) > 0 {
+			ip = h.IPAddrs[0]
+		}
+		add(mac, ip, h.Name)
+	}
+	out := make([]RouterLease, 0, len(order))
+	for _, m := range order {
+		out = append(out, *byMAC[m])
 	}
 	return out, nil
+}
+
+// Wifi recorre las radios del router (iwinfo) y junta sus clientes asociados.
+func (o *openwrt) Wifi(ctx context.Context) ([]WifiClient, error) {
+	var devs struct {
+		Devices []string `json:"devices"`
+	}
+	if err := o.call(ctx, "iwinfo", "devices", nil, &devs); err != nil {
+		return nil, err
+	}
+	out := []WifiClient{}
+	read := 0
+	for _, dev := range devs.Devices {
+		var info struct {
+			Mode      string `json:"mode"`
+			Frequency int    `json:"frequency"`
+		}
+		_ = o.call(ctx, "iwinfo", "info", map[string]string{"device": dev}, &info)
+		// Solo los puntos de acceso: una radio en modo cliente o malla no tiene
+		// equipos de la casa asociados.
+		if info.Mode != "" && info.Mode != "Master" {
+			continue
+		}
+		var al struct {
+			Results []struct {
+				MAC    string `json:"mac"`
+				Signal int    `json:"signal"`
+			} `json:"results"`
+		}
+		if err := o.call(ctx, "iwinfo", "assoclist", map[string]string{"device": dev}, &al); err != nil {
+			continue
+		}
+		read++
+		for _, c := range al.Results {
+			w := WifiClient{MAC: strings.ToUpper(c.MAC), Band: bandFromMHz(info.Frequency)}
+			if c.Signal != 0 {
+				s := c.Signal
+				w.Signal = &s
+			}
+			out = append(out, w)
+		}
+	}
+	if read == 0 && len(devs.Devices) > 0 {
+		return nil, errors.New("No se pudieron leer los clientes Wi-Fi.")
+	}
+	return out, nil
+}
+
+func bandFromMHz(f int) string {
+	switch {
+	case f == 0:
+		return ""
+	case f < 3000:
+		return "2,4 GHz"
+	case f < 5925:
+		return "5 GHz"
+	}
+	return "6 GHz"
+}
+
+// Caps pregunta a rpcd qué permite la sesión (session.access está abierto a
+// cualquier sesión). Si no responde, se supone acceso completo, como root.
+func (o *openwrt) Caps(ctx context.Context) RouterCaps {
+	if o.sid == "" {
+		if err := o.login(ctx); err != nil {
+			return RouterCaps{Block: true, Reboot: true}
+		}
+	}
+	can := func(scope, obj, fn string) (bool, error) {
+		var r struct {
+			Access bool `json:"access"`
+		}
+		err := o.call(ctx, "session", "access", map[string]string{"ubus_rpc_session": o.sid, "scope": scope, "object": obj, "function": fn}, &r)
+		return r.Access, err
+	}
+	all := func(checks ...[3]string) (bool, error) {
+		for _, c := range checks {
+			ok, err := can(c[0], c[1], c[2])
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	block, err := all([3]string{"ubus", "uci", "add"}, [3]string{"ubus", "uci", "delete"}, [3]string{"ubus", "uci", "commit"}, [3]string{"uci", "firewall", "write"})
+	if err != nil {
+		return RouterCaps{Block: true, Reboot: true}
+	}
+	reboot, err := can("ubus", "system", "reboot")
+	if err != nil {
+		return RouterCaps{Block: true, Reboot: true}
+	}
+	return RouterCaps{Block: block, Reboot: reboot}
 }
 
 const owPrefix = "umbral-bloqueo-"
@@ -519,6 +809,69 @@ func (m *mikrotik) Leases(ctx context.Context) ([]RouterLease, error) {
 		out = append(out, RouterLease{MAC: strings.ToUpper(l["mac-address"]), IP: l["address"], Name: name})
 	}
 	return out, nil
+}
+
+// Wifi lee la tabla de registro del paquete Wi-Fi que tenga el router: wifi
+// (RouterOS 7.13+), wifiwave2 (7.1 a 7.12) o wireless (el clásico).
+func (m *mikrotik) Wifi(ctx context.Context) ([]WifiClient, error) {
+	var lastErr error
+	for _, p := range []string{"/interface/wifi/registration-table", "/interface/wifiwave2/registration-table", "/interface/wireless/registration-table"} {
+		var r []map[string]string
+		if err := m.do(ctx, "GET", p, nil, &r); err != nil {
+			lastErr = err
+			continue
+		}
+		out := make([]WifiClient, 0, len(r))
+		for _, c := range r {
+			w := WifiClient{MAC: strings.ToUpper(c["mac-address"]), Band: rosBand(c["band"])}
+			sig := c["signal"]
+			if sig == "" {
+				sig = c["signal-strength"] // wireless: «-52» o «-52@6Mbps»
+			}
+			if i := strings.IndexByte(sig, '@'); i >= 0 {
+				sig = sig[:i]
+			}
+			var s int
+			if _, err := fmt.Sscan(sig, &s); err == nil && s != 0 {
+				w.Signal = &s
+			}
+			out = append(out, w)
+		}
+		return out, nil
+	}
+	return nil, lastErr
+}
+
+// rosBand convierte «5ghz-ax» en «5 GHz».
+func rosBand(b string) string {
+	switch {
+	case strings.HasPrefix(b, "2ghz"):
+		return "2,4 GHz"
+	case strings.HasPrefix(b, "5ghz"):
+		return "5 GHz"
+	case strings.HasPrefix(b, "6ghz"):
+		return "6 GHz"
+	}
+	return ""
+}
+
+// Caps mira las políticas del grupo del usuario. Si no se pueden leer, se
+// supone acceso completo.
+func (m *mikrotik) Caps(ctx context.Context) RouterCaps {
+	full := RouterCaps{Block: true, Reboot: true}
+	var us []map[string]string
+	if err := m.do(ctx, "GET", "/user?name="+url.QueryEscape(m.user), nil, &us); err != nil || len(us) == 0 {
+		return full
+	}
+	var gs []map[string]string
+	if err := m.do(ctx, "GET", "/user/group?name="+url.QueryEscape(us[0]["group"]), nil, &gs); err != nil || len(gs) == 0 {
+		return full
+	}
+	has := map[string]bool{}
+	for _, p := range strings.Split(gs[0]["policy"], ",") {
+		has[strings.TrimSpace(p)] = true
+	}
+	return RouterCaps{Block: has["write"], Reboot: has["reboot"]}
 }
 
 func (m *mikrotik) filters(ctx context.Context) ([]map[string]string, error) {

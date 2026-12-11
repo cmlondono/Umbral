@@ -22,6 +22,13 @@ export function deviceSub(v: NetDevice, gateway: string) {
   return v.vendor || (v.name ? 'Nombre anunciado por el equipo' : 'Sin nombre anunciado');
 }
 
+/** «Wi-Fi 5 GHz · señal buena (−52 dBm)», si el router lo ve en su Wi-Fi. */
+export function wifiLabel(v: NetDevice) {
+  if (v.link !== 'wifi') return '';
+  const q = v.signal == null ? '' : v.signal >= -60 ? 'señal buena' : v.signal >= -70 ? 'señal aceptable' : 'señal débil';
+  return ['Wi-Fi' + (v.band ? ' ' + v.band : ''), q && q + ' (' + String(v.signal).replace('-', '−') + ' dBm)'].filter(Boolean).join(' · ');
+}
+
 export function Red({ d }: { d: Derived }) {
   const s = useStore();
   const [edit, setEdit] = useState<{ mac: string; name: string; pinned: boolean } | null>(null);
@@ -33,6 +40,7 @@ export function Red({ d }: { d: Derived }) {
   const tsOnline = ts.peers.filter((p) => p.online).length;
   const rt = d.s.router;
   const rtOn = d.srvOn && rt.connected;
+  const canBlock = rtOn && rt.caps.block, canReboot = rtOn && rt.caps.reboot;
   const isBlocked = (v: NetDevice) => !!v.blocked || rt.blocked.includes(v.mac);
   const block = (v: NetDevice) => confirmModal({
     title: '¿Quitar Internet a ' + (v.name || v.mac) + '?', body: 'El router dejará de dar salida a Internet a este equipo (por su MAC). Seguirá conectado a la red de casa. Las conexiones ya abiertas pueden tardar unos minutos en cortarse. Si usa una MAC privada que cambia, la regla dejará de aplicarse.',
@@ -57,7 +65,7 @@ export function Red({ d }: { d: Derived }) {
   };
   const strip = [
     { k: 'Internet', badge: !d.srvOn || d.s.internet == null ? st('unknown') : d.s.internet ? st('connected', 'Conectada') : st('offline', 'Sin conexión'), sub: d.srvOn ? 'Comprobado desde el servidor' : 'Sin datos del servidor' },
-    { k: 'Router', v: rtOn && rt.info?.model ? rt.info.model : n.gateway || '—', sub: rtOn && rt.info ? rt.info.firmware + (rt.blocked.length ? ' · ' + rt.blocked.length + ' sin Internet' : '') : 'Puerta de enlace' },
+    { k: 'Router', v: rtOn && rt.info?.model ? rt.info.model : n.gateway || '—', sub: rtOn ? [rt.info?.firmware, rt.wifi && rt.wifiClients + ' por Wi-Fi', rt.blocked.length && rt.blocked.length + ' sin Internet'].filter(Boolean).join(' · ') || 'Conectado' : 'Puerta de enlace' },
     { k: 'Red local', v: n.subnet || '—', sub: devs.length + ' dispositivos detectados' },
     { k: 'Tailscale', v: ts.running ? 'Conectado' : ts.installed ? 'Desconectado' : 'No instalado', sub: ts.running ? tsOnline + ' de ' + ts.peers.length + ' dispositivos en línea' : 'Acceso desde fuera de casa' },
     { k: 'Último escaneo', v: n.lastScan ? agoIso(n.lastScan) : 'Aún no', sub: 'Cada ' + d.s.config.scanMinutes + ' min desde el servidor' },
@@ -111,10 +119,12 @@ export function Red({ d }: { d: Derived }) {
                       <td className="nowrap">{v.ip}</td>
                       <td className="hide-sm nowrap small">{v.mac}</td>
                       <td className="hide-sm nowrap">{v.online ? 'Ahora' : agoIso(v.lastSeen)}</td>
-                      <td><Badge s={st(v.status)} />{isBlocked(v) && <span style={{ display: 'block', marginTop: 4 }}><Badge s={st('warn', 'Sin Internet')} /></span>}</td>
+                      <td><Badge s={st(v.status)} />
+                        {d.srvOn && v.link === 'wifi' && <span className="sub" style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4 }}><Icon name="wifi" style={{ width: 14, height: 14 }} />{wifiLabel(v)}</span>}
+                        {isBlocked(v) && <span style={{ display: 'block', marginTop: 4 }}><Badge s={st('warn', 'Sin Internet')} /></span>}</td>
                       <td className="num"><div className="row-actions">
-                        {!ed && rtOn && v.ip === n.gateway && <button className="btn btn-sm btn-quiet btn-danger" onClick={reboot}><Icon name="restart" />Reiniciar router</button>}
-                        {!ed && rtOn && v.registered !== 'server' && v.ip !== n.gateway && (isBlocked(v)
+                        {!ed && canReboot && v.ip === n.gateway && <button className="btn btn-sm btn-quiet btn-danger" onClick={reboot}><Icon name="restart" />Reiniciar router</button>}
+                        {!ed && canBlock && v.registered !== 'server' && v.ip !== n.gateway && (isBlocked(v)
                           ? <button className="btn btn-sm" onClick={() => unblock(v)}>Devolver Internet</button>
                           : <button className="btn btn-sm btn-quiet btn-danger" onClick={() => block(v)} title="El router deja de darle salida a Internet">Quitar Internet</button>)}
                         {!ed && !v.registered && v.ip !== n.gateway && (
@@ -133,7 +143,7 @@ export function Red({ d }: { d: Derived }) {
           <div className="empty"><Icon name="radar" />{n.lastScan ? 'Ningún dispositivo coincide con este filtro.' : 'Todavía no hay escaneos. El primero se hace a los pocos segundos de arrancar el servicio.'}</div>
         )}
         {rows.length > 0 && pg.pager}
-        <p className="small muted" style={{ margin: 0, padding: '12px var(--pad)', borderTop: '1px solid var(--line)' }}>Los nombres salen del propio equipo (Bonjour o NetBIOS){rt.connected ? ', del DHCP del router' : ''} o del DNS del router, y el fabricante, de la MAC. Si un equipo no anuncia su nombre, pónselo tú con «Añadir a Dispositivos» o «Editar». Los iPhone y Android usan una MAC privada distinta para cada red, así que no muestran fabricante.</p>
+        <p className="small muted" style={{ margin: 0, padding: '12px var(--pad)', borderTop: '1px solid var(--line)' }}>Los nombres salen del propio equipo (Bonjour o NetBIOS){rt.connected ? ', del DHCP del router' : ''} o del DNS del router, y el fabricante, de la MAC.{rtOn && rt.wifi ? ' Un equipo cuenta como conectado si responde al escaneo o si el router lo tiene en su Wi-Fi ahora mismo.' : ''} Si un equipo no anuncia su nombre, pónselo tú con «Añadir a Dispositivos» o «Editar». Los iPhone y Android usan una MAC privada distinta para cada red, así que no muestran fabricante.</p>
       </Panel>
     </>
   );

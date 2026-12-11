@@ -8,7 +8,7 @@ import { Wizard, openWizardForImage } from '../features/servicios/Wizard';
 import { ContainerExtra, LogsModal } from '../features/servicios/ContainerExtra';
 import { pctLabel } from '../features/servicios/Disponibilidad';
 import { DeviceExtra } from '../features/inicio/DeviceExtra';
-import { deviceIcon } from '../features/red/Red';
+import { deviceIcon, wifiLabel } from '../features/red/Red';
 
 interface DrawerView {
   icon: IconName; title: string; subtitle: string; badge: StateInfo; second?: StateInfo; note?: string;
@@ -42,6 +42,7 @@ function deviceDrawer(id: string, d: Derived): DrawerView {
         facts: [
           { k: 'Dirección IP', v: v.ip + ' (la última en la que se vio)' }, { k: 'Dirección MAC', v: v.mac },
           { k: 'Última vez visto', v: v.online ? 'Ahora' : agoIso(v.lastSeen) }, { k: 'Visto por primera vez', v: agoIso(v.firstSeen) },
+          ...(v.link === 'wifi' ? [{ k: 'Conexión', v: wifiLabel(v) }] : []),
           ...(v.blocked ? [{ k: 'Internet', v: 'Bloqueado en el router' }] : []),
         ],
         groups: [], extra: <DeviceExtra key={v.mac} v={v} blocked={d.serverBlocked} /> };

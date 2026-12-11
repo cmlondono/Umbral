@@ -149,16 +149,21 @@ Solo con routers que tienen API. Cada modelo es un controlador con las mismas op
 
 | Router | API | Requisitos |
 |---|---|---|
-| OpenWrt 21 o posterior | ubus por JSON-RPC (`/ubus`), la misma que usa LuCI | Usuario root. `luci-mod-rpc` para leer el DHCP. |
-| MikroTik RouterOS 7 | REST (`/rest`) | Servicio `www-ssl` o `www` y un usuario con read, write, reboot y rest-api |
+| OpenWrt 21 o posterior | ubus por JSON-RPC (`/ubus`), la misma que usa LuCI | `luci-mod-rpc`. Para ver los equipos basta un usuario de solo lectura (el panel trae la ACL y las órdenes para crearlo); root puede además bloquear y reiniciar. |
+| MikroTik RouterOS 7 | REST (`/rest`) | Servicio `www-ssl` o `www` y un usuario con read y rest-api; write para bloquear y reboot para reiniciar |
+
+**Detección:** si no hay integración, Ajustes › Router pregunta a la puerta de enlace, sin credenciales, por HTTPS y luego HTTP: si `/ubus` contesta en JSON-RPC es OpenWrt; si `/rest/system/resource` pide autenticación básica es MikroTik. Si lo encuentra, propone configurarlo con la dirección ya puesta.
 
 **Qué hace:**
 - lee modelo, versión y tiempo encendido;
-- toma los nombres del DHCP para los equipos que no anuncian el suyo;
+- toma los nombres y las IP de los equipos que conoce: el DHCP y, en OpenWrt, también `getHostHints`, que incluye los de IP fija;
+- lee quién está asociado al Wi-Fi, con banda y señal: `iwinfo` en OpenWrt (solo radios en modo punto de acceso) y la tabla de registro de `wifi`, `wifiwave2` o `wireless` en MikroTik. Un equipo asociado cuenta como conectado aunque no responda al ARP, y uno nuevo se añade a la lista si su IP es de la red local (los de una Wi-Fi de invitados no);
 - quita o devuelve Internet a un equipo por su MAC:
   - en OpenWrt, con una regla `REJECT` de LAN a WAN llamada `umbral-bloqueo-…`;
   - en MikroTik, con una regla `drop` en `forward`, la primera de la cadena, comentada `umbral-bloqueo`;
 - reinicia el router.
+
+Cada lectura es independiente: si el usuario no tiene permiso para una, el resto sigue funcionando. Los permisos de escritura se consultan al router (`session.access` en OpenWrt, las políticas del grupo en MikroTik) y el panel solo ofrece lo que el usuario puede hacer; la API también lo comprueba.
 
 La contraseña vive en `secrets/router.json`. Si el router usa un certificado propio, hay que aceptarlo expresamente.
 

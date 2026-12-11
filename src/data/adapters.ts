@@ -1,4 +1,4 @@
-import type { AccessEvent, AuthStatus, Backups, RouterConfig, RouterInfo, CatalogApp, Config, ContainerDetails, DeploySpec, DockerDisk, History, HookURLs, Job, LivePoint, LogLine, Range, Rule, Session, Snapshot } from './types';
+import type { AccessEvent, AuthStatus, Backups, RouterConfig, RouterDetect, RouterTest, CatalogApp, Config, ContainerDetails, DeploySpec, DockerDisk, History, HookURLs, Job, LivePoint, LogLine, Range, Rule, Session, Snapshot } from './types';
 
 /* Interfaz única entre el panel y el servidor. La implementación real habla
  * con el servicio de Umbral (Go) en el mismo origen. */
@@ -29,7 +29,8 @@ export interface Adapter {
   accessLog(): Promise<AccessEvent[]>;
   systemCheck(): Promise<Snapshot>;
   setPeakThreshold(pct: number): Promise<Snapshot>;
-  testRouter(c: RouterConfig, password?: string): Promise<RouterInfo>;
+  detectRouter(): Promise<RouterDetect>;
+  testRouter(c: RouterConfig, password?: string): Promise<RouterTest>;
   saveRouter(c: RouterConfig, password?: string): Promise<Snapshot>;
   routerOp(op: 'block' | 'unblock' | 'reboot', mac?: string): Promise<Snapshot>;
   publish(port: number, local: number, label: string): Promise<Snapshot>;
@@ -127,6 +128,7 @@ export const httpAdapter: Adapter = {
   accessLog: () => call('GET', '/api/access'),
   systemCheck: () => call('POST', '/api/system/check', {}),
   setPeakThreshold: (pct) => call('PUT', '/api/cpu/threshold', { pct }),
+  detectRouter: () => call('GET', '/api/router/detect'),
   testRouter: (c, password) => call('POST', '/api/router/test', { ...c, ...(password !== undefined ? { password } : {}) }),
   saveRouter: (c, password) => call('PUT', '/api/router', { ...c, ...(password !== undefined ? { password } : {}) }),
   routerOp: (op, mac) => call('POST', '/api/router/' + op, { mac: mac || '', confirm: true }),

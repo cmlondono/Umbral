@@ -380,8 +380,7 @@ func (a *App) refreshSlow() {
 	a.tailscale, a.nextcloud, a.internet = ts, nc, &inet
 	a.mu.Unlock()
 	a.Router.Refresh(cfg.Router)
-	rs := a.Router.State()
-	a.Net.SetRouter(cfg, a.Router.Names(), rs.Blocked)
+	a.Net.SetRouter(cfg, a.Router.Data())
 }
 
 func (a *App) Wake(user, origin string) error {

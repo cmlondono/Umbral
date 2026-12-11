@@ -28,7 +28,7 @@ Es un único programa de unos 9 MB que gasta alrededor de 15 MB de RAM. No usa b
 - **Red**:
   - un mapa en Inicio con los equipos de casa que elijas, su IP actual y su estado;
   - los dispositivos conectados, con su nombre, fabricante y estado;
-  - con un router OpenWrt o MikroTik: nombres del DHCP, quitar Internet a un equipo y reiniciar el router.
+  - con un router OpenWrt o MikroTik (Umbral lo detecta solo): nombres de los equipos, quién está conectado por Wi-Fi y con qué señal y, si el usuario del router tiene permisos, quitar Internet a un equipo y reiniciar el router.
 - **PC**: encenderlo con Wake-on-LAN y abrir el escritorio remoto (RDP, RustDesk o Moonlight).
 - **Acceso remoto**: publicar el panel o cualquier servicio con HTTPS en tu red Tailscale, con un clic.
 - **Automatizaciones**: «cuando pase esto, si se cumple esto, haz esto».

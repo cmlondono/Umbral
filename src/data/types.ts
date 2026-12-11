@@ -104,6 +104,10 @@ export interface NetDevice {
   lastSeen: string;
   registered: 'server' | 'pc' | null;
   blocked?: boolean;
+  /** Asociado ahora al Wi-Fi del router (solo con integración de router). */
+  link?: 'wifi';
+  band?: string;
+  signal?: number;
 }
 
 export interface Network { subnet: string; gateway: string; iface: string; lastScan: string | null; devices: NetDevice[] }
@@ -263,7 +267,12 @@ export interface CPUView { now: CPUNow | null; peaks: CPUPeak[]; threshold: numb
 
 export interface RouterConfig { kind: '' | 'openwrt' | 'mikrotik'; url: string; user: string; insecure: boolean }
 export interface RouterInfo { model: string; firmware: string; uptimeSec: number; hostname: string }
-export interface RouterState { configured: boolean; kind: string; connected: boolean; error: string; info: RouterInfo | null; blocked: string[]; leases: number; checkedAt: string | null; hasPassword: boolean }
+export interface RouterCaps { block: boolean; reboot: boolean }
+export interface RouterState { configured: boolean; kind: string; connected: boolean; error: string; info: RouterInfo | null; blocked: string[]; leases: number; wifi: boolean; wifiClients: number; caps: RouterCaps; checkedAt: string | null; hasPassword: boolean }
+/** Resultado de «Probar conexión»: -1 si el usuario no puede leerlo. */
+export interface RouterTest extends RouterInfo { leases: number; wifi: number; caps: RouterCaps }
+/** Lo que se encuentra en la puerta de enlace. */
+export interface RouterDetect { gateway: string; kind: '' | 'openwrt' | 'mikrotik'; url: string; insecure: boolean }
 export interface ServeEntry { port: number; target: string; url: string; local: number }
 
 export interface SmartDisk { name: string; model: string; serial: string; sizeGB: number; kind: 'nvme' | 'ssd' | 'hdd' | ''; supported: boolean; passed: boolean | null; tempC: number | null; hours: number | null; reallocated: number | null; pending: number | null; uncorrectable: number | null; percentUsed: number | null; mediaErrors: number | null; health: 'ok' | 'warn' | 'fail' | 'unknown'; note: string }
