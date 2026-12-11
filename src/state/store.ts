@@ -75,7 +75,8 @@ export interface State {
   search: string;
   imgFilter: 'all' | 'used' | 'unused';
   imgSearch: string;
-  netFilter: 'all' | 'connected' | 'noReply';
+  netFilter: 'all' | 'connected' | 'noReply' | 'noData';
+  netNet: string;
   setTab: SetTab;
   range: Range;
   hist: Partial<Record<Range, History>>;
@@ -102,7 +103,7 @@ function loadPrefs(): Prefs {
 let state: State = {
   phase: 'loading', authConfigured: true, user: '', totp: false, recoveryLeft: 0, snap: null, online: true, lastOk: 0,
   page: 'home', moreOpen: false, drawer: null, modal: null, toasts: [], refreshing: false, prefs: loadPrefs(),
-  svcTab: 'containers', svcFilter: 'all', search: '', imgFilter: 'all', imgSearch: '', netFilter: 'all',
+  svcTab: 'containers', svcFilter: 'all', search: '', imgFilter: 'all', imgSearch: '', netFilter: 'all', netNet: '',
   setTab: 'ui', range: '24h', hist: {}, busy: {}, checkingPc: false, scanning: false, wiz: null, pull: null, logs: null, catalog: null,
   updJobs: {}, updView: {}, busyBackup: false, toolDraft: null, editingTool: false,
 };

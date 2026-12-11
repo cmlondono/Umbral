@@ -93,7 +93,7 @@ const snap: Snapshot = {
       ] },
     ],
   },
-  router: { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, wifi: false, wifiClients: 0, caps: { block: false, reboot: false }, checkedAt: null, hasPassword: false },
+  router: { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, wifi: false, wifiClients: 0, caps: { block: false, reboot: false }, networks: [], schedules: {}, schedRead: false, schedApplied: [], schedDiffer: [], checkedAt: null, hasPassword: false },
   system: {
     helperInstalled: true, requested: null,
     smart: { at: minsAgo(80), available: true, disks: [
@@ -209,15 +209,31 @@ export const fixtureAdapter: Adapter = {
   applyMajor: (name) => guard(() => { throw new ApiError('En el servidor simulado no se actualiza ' + name + '.', 409); }),
   backupNextcloud: (code) => guard(() => { need2fa(code); const id = 'nc' + Date.now(); const j: Job = { id, kind: 'ncfiles', target: 'nextcloud', state: 'running', progress: 0, message: '', steps: ['Comprobando el disco externo', 'Copia de la base de datos', 'Copiando la base de datos al disco externo', 'Copiando los archivos de Nextcloud', 'Guardando la instantánea'].map((label) => ({ label, state: 'pending' })), result: null } as unknown as Job; jobs.set(id, j);
     let k = 0; const tick = () => { if (k > 0) j.steps[k - 1].state = 'done'; if (k < j.steps.length) { j.steps[k].state = 'running'; k++; setTimeout(tick, 700); } else { j.state = 'done'; j.message = 'Copia completa en el disco externo.'; ncSnaps.unshift({ name: '20261028-120000', at: now(), ok: true, error: '', files: 12, transferredMB: 64, totalMB: 212064, seconds: 4, maintenance: false, exists: true }); } }; tick(); return j; }),
-  // En el simulador, el usuario «root» (o «admin» en MikroTik) puede todo; cualquier otro es de solo lectura.
   detectRouter: () => guard(() => ({ gateway: snap.network.gateway, kind: 'openwrt' as const, url: 'https://' + snap.network.gateway, insecure: true })),
   testRouter: (c, password) => guard(() => { if (!password && !snap.router.hasPassword) throw new ApiError('Falta la contraseña del router.', 502); if (!c.url.startsWith('http')) throw new ApiError('El router no responde en ' + c.url + '.', 502); const full = c.user === 'root' || c.user === 'admin'; return { model: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: full ? 86400 * 3 : 0, hostname: 'router', leases: 7, wifi: 3, caps: { block: full, reboot: full } }; }),
   saveRouter: (c, password) => guard(() => {
     snap.config.router = c;
     const full = c.user === 'root' || c.user === 'admin';
     const wifi: Record<string, { band: string; signal: number }> = { 'DA:A1:19:5E:22:B0': { band: '5 GHz', signal: -52 }, '44:00:49:9B:31:C7': { band: '2,4 GHz', signal: -67 }, '5E:22:B0:DA:A1:19': { band: '5 GHz', signal: -58 } };
-    snap.router = c.kind ? { configured: true, kind: c.kind, connected: true, error: '', info: { model: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: full ? 86400 * 3 : 0, hostname: 'router' }, blocked: [], leases: 7, wifi: true, wifiClients: 3, caps: { block: full, reboot: full }, checkedAt: now(), hasPassword: password !== undefined ? !!password : snap.router.hasPassword } : { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, wifi: false, wifiClients: 0, caps: { block: false, reboot: false }, checkedAt: null, hasPassword: false };
-    snap.network.devices = snap.network.devices.map((d) => { const w = c.kind ? wifi[d.mac] : undefined; const { link: _l, band: _b, signal: _s, ...rest } = d; return w ? { ...rest, link: 'wifi' as const, band: w.band, signal: w.signal, online: true } : rest; });
+    snap.router = c.kind ? { configured: true, kind: c.kind, connected: true, error: '', info: { model: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'hAP ax2' : 'GL.iNet GL-MT6000', firmware: !full && c.kind === 'openwrt' ? '' : c.kind === 'mikrotik' ? 'RouterOS 7.16.1' : 'OpenWrt 24.10.0', uptimeSec: full ? 86400 * 3 : 0, hostname: 'router' }, blocked: [], leases: 10, wifi: true, wifiClients: 5, caps: { block: full, reboot: full },
+      networks: [{ name: 'invitados', vlan: 30, subnet: '192.168.30.0/24', up: true }, { name: 'iot', vlan: 20, subnet: '192.168.20.0/24', up: true }, { name: 'lan', vlan: 0, subnet: '192.168.1.0/24', up: true }],
+      schedules: snap.router.schedules, schedRead: full, schedApplied: full ? Object.keys(snap.router.schedules) : [], schedDiffer: [], checkedAt: now(), hasPassword: password !== undefined ? !!password : snap.router.hasPassword }
+      : { configured: false, kind: '', connected: false, error: '', info: null, blocked: [], leases: 0, wifi: false, wifiClients: 0, caps: { block: false, reboot: false }, networks: [], schedules: snap.router.schedules, schedRead: false, schedApplied: [], schedDiffer: [], checkedAt: null, hasPassword: false };
+    if (snap.router.info) snap.router.info.clock = new Date().toTimeString().slice(0, 5);
+    const extra = ['AC:84:C6:11:20:31', 'B0:A7:32:5C:20:40', '62:9E:11:7D:30:12'];
+    snap.network.devices = snap.network.devices.filter((d) => !extra.includes(d.mac)).map((d) => { const w = c.kind ? wifi[d.mac] : undefined; const { link: _l, band: _b, signal: _s, net: _n, ...rest } = d; return { ...rest, ...(c.kind ? { net: 'lan' } : {}), ...(w ? { link: 'wifi' as const, band: w.band, signal: w.signal, online: true } : {}) }; });
+    if (c.kind) snap.network.devices.push(
+      { ip: '192.168.20.31', mac: 'AC:84:C6:11:20:31', name: 'enchufe-cocina', custom: '', pinned: false, vendor: 'TP-Link', online: true, firstSeen: minsAgo(4000), lastSeen: now(), registered: null, net: 'iot', link: 'wifi', band: '2,4 GHz', signal: -71 },
+      { ip: '192.168.20.40', mac: 'B0:A7:32:5C:20:40', name: 'camara-entrada', custom: '', pinned: false, vendor: '', online: false, firstSeen: minsAgo(9000), lastSeen: minsAgo(9000), registered: null, net: 'iot', unverified: true },
+      { ip: '192.168.30.12', mac: '62:9E:11:7D:30:12', name: 'Galaxy-S24', custom: '', pinned: false, vendor: 'MAC privada (aleatoria)', online: true, firstSeen: minsAgo(30), lastSeen: now(), registered: null, net: 'invitados', link: 'wifi', band: '5 GHz', signal: -63 },
+    );
+    return S();
+  }),
+  setSchedule: (mac, windows) => guard(() => {
+    if (!snap.router.caps.block) throw new ApiError('El usuario del router no tiene permiso para cambiar el cortafuegos.', 502);
+    const sc = { ...snap.router.schedules };
+    if (windows.length) sc[mac] = windows; else delete sc[mac];
+    snap.router = { ...snap.router, schedules: sc, schedApplied: Object.keys(sc), schedDiffer: [] };
     return S();
   }),
   routerOp: (op, mac) => guard(() => { if (op === 'block' && mac) snap.router.blocked = [...snap.router.blocked, mac]; if (op === 'unblock') snap.router.blocked = snap.router.blocked.filter((m) => m !== mac); snap.network.devices = snap.network.devices.map((d) => ({ ...d, blocked: snap.router.blocked.includes(d.mac) })); return S(); }),

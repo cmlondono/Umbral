@@ -104,10 +104,11 @@ export interface NetDevice {
   lastSeen: string;
   registered: 'server' | 'pc' | null;
   blocked?: boolean;
-  /** Asociado ahora al Wi-Fi del router (solo con integración de router). */
   link?: 'wifi';
   band?: string;
   signal?: number;
+  net?: string;
+  unverified?: boolean;
 }
 
 export interface Network { subnet: string; gateway: string; iface: string; lastScan: string | null; devices: NetDevice[] }
@@ -266,12 +267,12 @@ export interface CPUPeak { from: string; to: string; open: boolean; max: number;
 export interface CPUView { now: CPUNow | null; peaks: CPUPeak[]; threshold: number; error: string }
 
 export interface RouterConfig { kind: '' | 'openwrt' | 'mikrotik'; url: string; user: string; insecure: boolean }
-export interface RouterInfo { model: string; firmware: string; uptimeSec: number; hostname: string }
+export interface RouterInfo { model: string; firmware: string; uptimeSec: number; hostname: string; clock?: string }
+export interface RouterNet { name: string; vlan: number; subnet: string; up: boolean }
+export interface SchedWindow { start: string; stop: string; days: number[] }
 export interface RouterCaps { block: boolean; reboot: boolean }
-export interface RouterState { configured: boolean; kind: string; connected: boolean; error: string; info: RouterInfo | null; blocked: string[]; leases: number; wifi: boolean; wifiClients: number; caps: RouterCaps; checkedAt: string | null; hasPassword: boolean }
-/** Resultado de «Probar conexión»: -1 si el usuario no puede leerlo. */
+export interface RouterState { configured: boolean; kind: string; connected: boolean; error: string; info: RouterInfo | null; blocked: string[]; leases: number; wifi: boolean; wifiClients: number; caps: RouterCaps; networks: RouterNet[]; schedules: Record<string, SchedWindow[]>; schedRead: boolean; schedApplied: string[]; schedDiffer: string[]; checkedAt: string | null; hasPassword: boolean }
 export interface RouterTest extends RouterInfo { leases: number; wifi: number; caps: RouterCaps }
-/** Lo que se encuentra en la puerta de enlace. */
 export interface RouterDetect { gateway: string; kind: '' | 'openwrt' | 'mikrotik'; url: string; insecure: boolean }
 export interface ServeEntry { port: number; target: string; url: string; local: number }
 

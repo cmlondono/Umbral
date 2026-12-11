@@ -155,15 +155,20 @@ Solo con routers que tienen API. Cada modelo es un controlador con las mismas op
 **Detección:** si no hay integración, Ajustes › Router pregunta a la puerta de enlace, sin credenciales, por HTTPS y luego HTTP: si `/ubus` contesta en JSON-RPC es OpenWrt; si `/rest/system/resource` pide autenticación básica es MikroTik. Si lo encuentra, propone configurarlo con la dirección ya puesta.
 
 **Qué hace:**
-- lee modelo, versión y tiempo encendido;
-- toma los nombres y las IP de los equipos que conoce: el DHCP y, en OpenWrt, también `getHostHints`, que incluye los de IP fija;
-- lee quién está asociado al Wi-Fi, con banda y señal: `iwinfo` en OpenWrt (solo radios en modo punto de acceso) y la tabla de registro de `wifi`, `wifiwave2` o `wireless` en MikroTik. Un equipo asociado cuenta como conectado aunque no responda al ARP, y uno nuevo se añade a la lista si su IP es de la red local (los de una Wi-Fi de invitados no);
+- lee modelo, versión, tiempo encendido y la hora del router, que el panel muestra porque los horarios se aplican con ella. Sin permiso para `system.board` sigue conectado, solo sin modelo;
+- toma los nombres y las IP de los equipos que conoce: el DHCP y, en OpenWrt, también `getHostHints`, que incluye los de IP fija. Solo una concesión DHCP activa añade un equipo nuevo a la lista; las pistas solo aportan nombre e IP;
+- lee quién está asociado al Wi-Fi, con banda y señal: `iwinfo` en OpenWrt (solo radios en modo punto de acceso) y la tabla de registro en MikroTik, probando por orden `wifi` (RouterOS 7.13 o posterior), `wifiwave2` (7.1 a 7.12) y `wireless` (el paquete clásico). Un equipo asociado cuenta como conectado aunque no responda al ARP, y uno nuevo se añade a la lista si su IP es de la red local (los de una Wi-Fi de invitados no);
+- lee las redes locales del router (`network.interface dump` en OpenWrt; `/ip/address` y `/interface/vlan` en MikroTik): las interfaces con IPv4 privada y sin la ruta por defecto, con su VLAN si el dispositivo la lleva (`br-lan.20`). Red filtra por red y cada equipo dice en cuál está;
+- en las redes que no son la del servidor, el escaneo no llega: los equipos salen de las concesiones DHCP del router y cuentan como conectados solo si están en su Wi-Fi. Por cable no hay dato fiable (la tabla ARP del router conserva equipos que ya se fueron), así que se muestran como «Sin datos»;
+- horarios sin Internet por MAC: franjas con días que el router aplica con su hora (reglas con `start_time`, `stop_time` y `weekdays` llamadas `umbral-horario-…` en OpenWrt; reglas `drop` con `time` comentadas `umbral-horario` en MikroTik). Las que cruzan la medianoche se parten en dos: hasta las 23:59:59 los días elegidos y desde las 00:00 el día siguiente. Hasta 6 franjas por equipo. Umbral guarda los horarios en `router-horarios.json` y en cada lectura los compara con las reglas del router, tramo a tramo: solo se muestran como aplicados si coinciden exactamente; si no, se avisa;
 - quita o devuelve Internet a un equipo por su MAC:
-  - en OpenWrt, con una regla `REJECT` de LAN a WAN llamada `umbral-bloqueo-…`;
+  - en OpenWrt, con una regla `REJECT` desde cualquier red local a WAN llamada `umbral-bloqueo-…`;
   - en MikroTik, con una regla `drop` en `forward`, la primera de la cadena, comentada `umbral-bloqueo`;
 - reinicia el router.
 
-Cada lectura es independiente: si el usuario no tiene permiso para una, el resto sigue funcionando. Los permisos de escritura se consultan al router (`session.access` en OpenWrt, las políticas del grupo en MikroTik) y el panel solo ofrece lo que el usuario puede hacer; la API también lo comprueba.
+Cada lectura es independiente: si el usuario no tiene permiso para una, el resto sigue funcionando. Los permisos de escritura se consultan al router (`session.access` en OpenWrt, abierto a cualquier sesión; las políticas del grupo del usuario en MikroTik). Si el router no responde a esa consulta, se supone acceso completo, como con root, y el panel solo ofrece lo que el usuario puede hacer; la API también lo comprueba.
+
+Al probar una configuración, el panel dice cuántos equipos y clientes Wi-Fi ve ese usuario y qué podrá hacer, antes de guardarla. Al quitar la integración, los bloqueos y horarios siguen en el router.
 
 La contraseña vive en `secrets/router.json`. Si el router usa un certificado propio, hay que aceptarlo expresamente.
 

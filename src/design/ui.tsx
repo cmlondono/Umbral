@@ -95,7 +95,7 @@ const STATES = {
   removing: ['Eliminando…', 'busy', 'loader'], paused: ['En pausa', 'off', 'minus'], created: ['Creado, sin iniciar', 'off', 'minus'], dead: ['Con error', 'err', 'x'],
   appOk: ['Responde', 'ok', 'check'], appFail: ['No responde', 'err', 'x'], healthy: ['Saludable', 'ok', 'check'], unhealthy: ['No saludable', 'err', 'x'], healthStarting: ['Arrancando…', 'busy', 'loader'],
   noCheck: ['Sin comprobación', 'off', 'dash'], na: ['No aplica', 'off', 'dash'],
-  connected: ['Conectado', 'ok', 'check'], noReply: ['Sin respuesta', 'off', 'minus'],
+  connected: ['Conectado', 'ok', 'check'], noReply: ['Sin respuesta', 'off', 'minus'], noData: ['Sin datos', 'off', 'help'],
   pending: ['Sin configurar', 'setup', 'wrench'], notConfigured: ['Sin configurar', 'setup', 'wrench'],
   active: ['Activa', 'ok', 'check'], disabled: ['Desactivada', 'off', 'minus'],
   resOk: ['Correcto', 'ok', 'check'], resErr: ['Error', 'err', 'x'],

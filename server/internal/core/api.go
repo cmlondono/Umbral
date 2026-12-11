@@ -372,6 +372,37 @@ func (a *App) Handler(web fs.FS) http.Handler {
 		writeJSON(w, 200, a.Snapshot())
 	})
 
+	auth("PUT /api/router/schedule", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			MAC     string        `json:"mac"`
+			Windows []SchedWindow `json:"windows"`
+			Confirm bool          `json:"confirm"`
+		}
+		if err := readJSON(r, &b); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if b.Windows == nil {
+			b.Windows = []SchedWindow{}
+		}
+		if err := ValidSchedule(b.Windows); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if len(b.Windows) > 0 && !b.Confirm {
+			fail(w, 400, "Esta acción necesita confirmación.")
+			return
+		}
+		err := a.Router.SetSchedule(a.Cfg.Get().Router, b.MAC, b.Windows)
+		a.Log(userOf(r), b.MAC, map[bool]string{true: "Horario sin Internet", false: "Horario quitado"}[len(b.Windows) > 0], err, SchedText(b.Windows))
+		if err != nil {
+			fail(w, 502, err.Error())
+			return
+		}
+		a.Net.SetRouter(a.Cfg.Get(), a.Router.Data())
+		writeJSON(w, 200, a.Snapshot())
+	})
+
 	/* Publicar en Tailscale con HTTPS */
 	auth("POST /api/tailscale/serve", func(w http.ResponseWriter, r *http.Request) {
 		var b struct {

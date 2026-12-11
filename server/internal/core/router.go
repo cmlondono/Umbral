@@ -18,38 +18,40 @@ import (
 	"time"
 )
 
-/* Integración con el router. Cada modelo es un controlador con las mismas
- * operaciones; hoy hay dos:
- *  - OpenWrt, por ubus (JSON-RPC en /ubus, el mismo que usa LuCI);
- *  - MikroTik RouterOS 7, por su API REST (/rest).
- * Lo que da al panel: modelo y versión, los equipos que el router conoce (DHCP
- * y, en OpenWrt, también los de IP fija), quién está conectado por Wi-Fi con
- * su banda y señal, bloquear o desbloquear el acceso a Internet de un equipo
- * por su MAC y reiniciar el router. Lo que el usuario del router no tenga
- * permiso para hacer no se ofrece: basta un usuario de solo lectura para ver
- * los equipos. La contraseña vive en secrets/router.json. */
-
 type RouterInfo struct {
 	Model    string `json:"model"`
 	Firmware string `json:"firmware"`
 	Uptime   int64  `json:"uptimeSec"`
 	Hostname string `json:"hostname"`
+	Clock    string `json:"clock"`
 }
 
 type RouterLease struct {
 	MAC  string `json:"mac"`
 	IP   string `json:"ip"`
 	Name string `json:"name"`
+	Hint bool   `json:"-"`
 }
 
-// WifiClient es un equipo asociado ahora mismo a una red Wi-Fi del router.
+type RouterNet struct {
+	Name   string `json:"name"`
+	VLAN   int    `json:"vlan"`
+	Subnet string `json:"subnet"`
+	Up     bool   `json:"up"`
+}
+
+type SchedWindow struct {
+	Start string `json:"start"`
+	Stop  string `json:"stop"`
+	Days  []int  `json:"days"`
+}
+
 type WifiClient struct {
 	MAC    string `json:"mac"`
-	Band   string `json:"band"`   // «2,4 GHz», «5 GHz», «6 GHz» o vacío
-	Signal *int   `json:"signal"` // dBm
+	Band   string `json:"band"`
+	Signal *int   `json:"signal"`
 }
 
-// RouterCaps: lo que el usuario del router puede hacer además de leer.
 type RouterCaps struct {
 	Block  bool `json:"block"`
 	Reboot bool `json:"reboot"`
@@ -58,35 +60,43 @@ type RouterCaps struct {
 type routerDriver interface {
 	Info(ctx context.Context) (RouterInfo, error)
 	Leases(ctx context.Context) ([]RouterLease, error)
-	// Wifi devuelve los clientes asociados; error si el router no deja leerlos.
 	Wifi(ctx context.Context) ([]WifiClient, error)
 	Caps(ctx context.Context) RouterCaps
+	Networks(ctx context.Context) ([]RouterNet, error)
 	Blocked(ctx context.Context) ([]string, error)
+	Scheduled(ctx context.Context) (map[string][]schedSeg, error)
+	SetSchedule(ctx context.Context, mac string, ws []SchedWindow) error
 	Block(ctx context.Context, mac string) error
 	Unblock(ctx context.Context, mac string) error
 	Reboot(ctx context.Context) error
 }
 
 type RouterState struct {
-	Configured  bool        `json:"configured"`
-	Kind        string      `json:"kind"`
-	Connected   bool        `json:"connected"`
-	Error       string      `json:"error"`
-	Info        *RouterInfo `json:"info"`
-	Blocked     []string    `json:"blocked"`
-	Leases      int         `json:"leases"`
-	Wifi        bool        `json:"wifi"` // el router deja leer sus clientes Wi-Fi
-	WifiClients int         `json:"wifiClients"`
-	Caps        RouterCaps  `json:"caps"`
-	CheckedAt   *time.Time  `json:"checkedAt"`
-	HasPass     bool        `json:"hasPassword"`
+	Configured   bool                     `json:"configured"`
+	Kind         string                   `json:"kind"`
+	Connected    bool                     `json:"connected"`
+	Error        string                   `json:"error"`
+	Info         *RouterInfo              `json:"info"`
+	Blocked      []string                 `json:"blocked"`
+	Leases       int                      `json:"leases"`
+	Wifi         bool                     `json:"wifi"`
+	WifiClients  int                      `json:"wifiClients"`
+	Caps         RouterCaps               `json:"caps"`
+	Networks     []RouterNet              `json:"networks"`
+	Schedules    map[string][]SchedWindow `json:"schedules"`
+	SchedRead    bool                     `json:"schedRead"`
+	SchedApplied []string                 `json:"schedApplied"`
+	SchedDiffer  []string                 `json:"schedDiffer"`
+	CheckedAt    *time.Time               `json:"checkedAt"`
+	HasPass      bool                     `json:"hasPassword"`
 }
 
-// RouterData es lo que el escaneo de la red toma del router.
 type RouterData struct {
-	Names   map[string]string     // MAC → nombre
-	IPs     map[string]string     // MAC → IP
-	Wifi    map[string]WifiClient // MAC → cliente Wi-Fi
+	Names   map[string]string
+	IPs     map[string]string
+	Wifi    map[string]WifiClient
+	Leased  map[string]bool
+	Nets    []RouterNet
 	Blocked []string
 }
 
@@ -97,17 +107,24 @@ type routerSecret struct {
 }
 
 type Router struct {
-	mu   sync.Mutex
-	st   RouterState
-	sec  routerSecret
-	f    jsonFile[routerSecret]
-	data RouterData
+	mu    sync.Mutex
+	st    RouterState
+	sec   routerSecret
+	f     jsonFile[routerSecret]
+	data  RouterData
+	sched map[string][]SchedWindow
+	sf    jsonFile[map[string][]SchedWindow]
 }
 
 func newRouter(dataDir string) *Router {
-	r := &Router{st: RouterState{Blocked: []string{}}}
+	r := &Router{st: RouterState{Blocked: []string{}}, sched: map[string][]SchedWindow{}}
 	r.f.path = filepath.Join(dataDir, "secrets", "router.json")
 	_ = r.f.Load(&r.sec)
+	r.sf.path = filepath.Join(dataDir, "router-horarios.json")
+	_ = r.sf.Load(&r.sched)
+	if r.sched == nil {
+		r.sched = map[string][]SchedWindow{}
+	}
 	return r
 }
 
@@ -126,12 +143,17 @@ func (r *Router) State() RouterState {
 	defer r.mu.Unlock()
 	s := r.st
 	s.Blocked = append([]string{}, r.st.Blocked...)
+	s.Networks = append([]RouterNet{}, r.st.Networks...)
+	s.SchedApplied = append([]string{}, r.st.SchedApplied...)
+	s.SchedDiffer = append([]string{}, r.st.SchedDiffer...)
+	s.Schedules = make(map[string][]SchedWindow, len(r.sched))
+	for k, v := range r.sched {
+		s.Schedules[k] = v
+	}
 	s.HasPass = r.sec.Password != ""
 	return s
 }
 
-// Data devuelve lo último leído del router (los mapas no se modifican después:
-// Refresh los sustituye enteros).
 func (r *Router) Data() RouterData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -168,8 +190,8 @@ func (r *Router) driver(c RouterConfig) (routerDriver, error) {
 // Refresh lee el estado del router (cada minuto y con «Actualizar»).
 func (r *Router) Refresh(c RouterConfig) {
 	now := time.Now()
-	st := RouterState{Configured: c.Kind != "", Kind: c.Kind, Blocked: []string{}, CheckedAt: &now}
-	data := RouterData{Names: map[string]string{}, IPs: map[string]string{}, Wifi: map[string]WifiClient{}}
+	st := RouterState{Configured: c.Kind != "", Kind: c.Kind, Blocked: []string{}, Networks: []RouterNet{}, SchedApplied: []string{}, SchedDiffer: []string{}, CheckedAt: &now}
+	data := RouterData{Names: map[string]string{}, IPs: map[string]string{}, Wifi: map[string]WifiClient{}, Leased: map[string]bool{}}
 	if c.Kind != "" {
 		if d, err := r.driver(c); err != nil {
 			st.Error = err.Error()
@@ -178,8 +200,6 @@ func (r *Router) Refresh(c RouterConfig) {
 			info, err := d.Info(ctx)
 			if err == nil {
 				st.Connected, st.Info = true, &info
-				// Cada lectura es independiente: un usuario de solo lectura puede
-				// no tener permiso para alguna y el resto sigue sirviendo.
 				if ls, e := d.Leases(ctx); e == nil {
 					st.Leases = len(ls)
 					for _, l := range ls {
@@ -190,7 +210,17 @@ func (r *Router) Refresh(c RouterConfig) {
 						if l.IP != "" {
 							data.IPs[mac] = l.IP
 						}
+						if !l.Hint {
+							data.Leased[mac] = true
+						}
 					}
+				}
+				if ns, e := d.Networks(ctx); e == nil {
+					st.Networks, data.Nets = ns, ns
+				}
+				if sc, e := d.Scheduled(ctx); e == nil {
+					st.SchedRead = true
+					st.SchedApplied, st.SchedDiffer = r.schedCheck(sc)
 				}
 				if ws, e := d.Wifi(ctx); e == nil {
 					st.Wifi, st.WifiClients = true, len(ws)
@@ -213,12 +243,10 @@ func (r *Router) Refresh(c RouterConfig) {
 	r.mu.Unlock()
 }
 
-// RouterTest: lo que se ve al probar una configuración, para que el panel
-// diga qué podrá hacer Umbral con ese usuario antes de guardarla.
 type RouterTest struct {
 	RouterInfo
-	Leases int        `json:"leases"` // -1 si no deja leerlos
-	Wifi   int        `json:"wifi"`   // -1 si no deja leerlos
+	Leases int        `json:"leases"`
+	Wifi   int        `json:"wifi"`
 	Caps   RouterCaps `json:"caps"`
 }
 
@@ -288,6 +316,156 @@ func (r *Router) Do(c RouterConfig, op, mac string) error {
 	return errors.New("Operación desconocida.")
 }
 
+func (r *Router) SetSchedule(c RouterConfig, mac string, ws []SchedWindow) error {
+	hw, err := net.ParseMAC(mac)
+	if err != nil {
+		return errors.New("MAC no válida.")
+	}
+	mac = strings.ToUpper(hw.String())
+	if err := ValidSchedule(ws); err != nil {
+		return err
+	}
+	d, err := r.driver(c)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if !d.Caps(ctx).Block {
+		return errors.New("El usuario del router no tiene permiso para cambiar el cortafuegos.")
+	}
+	if err := d.SetSchedule(ctx, mac, ws); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if len(ws) == 0 {
+		delete(r.sched, mac)
+	} else {
+		r.sched[mac] = ws
+	}
+	err = r.sf.Save(r.sched)
+	r.mu.Unlock()
+	if sc, e := d.Scheduled(ctx); e == nil {
+		ok, differ := r.schedCheck(sc)
+		r.mu.Lock()
+		r.st.SchedRead, r.st.SchedApplied, r.st.SchedDiffer = true, ok, differ
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func (r *Router) schedCheck(onRouter map[string][]schedSeg) (applied, differ []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	applied, differ = []string{}, []string{}
+	key := func(ss []schedSeg) string {
+		l := make([]string, len(ss))
+		for i, x := range ss {
+			l[i] = fmt.Sprint(x.Start, "-", x.Stop, x.Days)
+		}
+		sort.Strings(l)
+		return strings.Join(l, "|")
+	}
+	macs := map[string]bool{}
+	for m := range r.sched {
+		macs[m] = true
+	}
+	for m := range onRouter {
+		macs[m] = true
+	}
+	for m := range macs {
+		switch {
+		case key(onRouter[m]) != key(splitSchedule(r.sched[m])):
+			differ = append(differ, m)
+		case len(r.sched[m]) > 0:
+			applied = append(applied, m)
+		}
+	}
+	sort.Strings(applied)
+	sort.Strings(differ)
+	return applied, differ
+}
+
+func ValidSchedule(ws []SchedWindow) error {
+	if len(ws) > 6 {
+		return errors.New("Como mucho 6 franjas por equipo.")
+	}
+	for _, w := range ws {
+		a, ok1 := parseHM(w.Start)
+		b, ok2 := parseHM(w.Stop)
+		if !ok1 || !ok2 {
+			return errors.New("Las horas deben ser como 22:00.")
+		}
+		if a == b {
+			return errors.New("La hora de inicio y la de fin no pueden ser la misma.")
+		}
+		if len(w.Days) == 0 {
+			return errors.New("Elige al menos un día en cada franja.")
+		}
+		for _, d := range w.Days {
+			if d < 0 || d > 6 {
+				return errors.New("Día no válido.")
+			}
+		}
+	}
+	return nil
+}
+
+func SchedText(ws []SchedWindow) string {
+	letters := []string{"D", "L", "M", "X", "J", "V", "S"}
+	var out []string
+	for _, w := range ws {
+		days := append([]int{}, w.Days...)
+		sort.Slice(days, func(i, j int) bool { return (days[i]+6)%7 < (days[j]+6)%7 })
+		l := make([]string, len(days))
+		for i, d := range days {
+			l[i] = letters[d]
+		}
+		out = append(out, w.Start+"–"+w.Stop+" "+strings.Join(l, " "))
+	}
+	return strings.Join(out, "; ")
+}
+
+func parseHM(s string) (int, bool) {
+	var h, m int
+	if len(s) != 5 || s[2] != ':' {
+		return 0, false
+	}
+	if _, err := fmt.Sscanf(s, "%d:%d", &h, &m); err != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, false
+	}
+	return h*60 + m, true
+}
+
+type schedSeg struct {
+	Start, Stop string
+	Days        []int
+}
+
+func splitSchedule(ws []SchedWindow) []schedSeg {
+	var out []schedSeg
+	for _, w := range ws {
+		a, _ := parseHM(w.Start)
+		b, _ := parseHM(w.Stop)
+		days := append([]int{}, w.Days...)
+		sort.Ints(days)
+		if a < b {
+			out = append(out, schedSeg{w.Start + ":00", w.Stop + ":00", days})
+			continue
+		}
+		next := make([]int, len(days))
+		for i, d := range days {
+			next[i] = (d + 1) % 7
+		}
+		sort.Ints(next)
+		out = append(out, schedSeg{w.Start + ":00", "23:59:59", days})
+		if b > 0 {
+			out = append(out, schedSeg{"00:00:00", w.Stop + ":00", next})
+		}
+	}
+	return out
+}
+
 func ValidRouter(c RouterConfig) error {
 	if c.Kind == "" {
 		return nil
@@ -305,17 +483,13 @@ func ValidRouter(c RouterConfig) error {
 	return nil
 }
 
-// RouterDetect es lo que se encuentra en la puerta de enlace.
 type RouterDetect struct {
 	Gateway  string `json:"gateway"`
-	Kind     string `json:"kind"` // vacío si no tiene una API que Umbral sepa usar
+	Kind     string `json:"kind"`
 	URL      string `json:"url"`
-	Insecure bool   `json:"insecure"` // usa un certificado propio
+	Insecure bool   `json:"insecure"`
 }
 
-// DetectRouter mira si la puerta de enlace responde como OpenWrt (ubus) o
-// como MikroTik (REST), primero por HTTPS y después por HTTP. Solo pregunta
-// a la puerta de enlace y sin credenciales.
 func DetectRouter(gateway string) RouterDetect {
 	out := RouterDetect{Gateway: gateway}
 	if net.ParseIP(gateway) == nil {
@@ -331,8 +505,6 @@ func DetectRouter(gateway string) RouterDetect {
 	for _, base := range []string{"https://" + host, "http://" + host} {
 		hc, insecure := strict, false
 		if strings.HasPrefix(base, "https") {
-			// Se prueba con el certificado verificado; si no es de confianza,
-			// se repite aceptándolo y se avisa.
 			res, err := strict.Get(base + "/")
 			if err != nil {
 				if !strings.Contains(err.Error(), "certificate") && !strings.Contains(err.Error(), "x509") {
@@ -445,7 +617,6 @@ func (o *openwrt) call(ctx context.Context, obj, method string, args any, out an
 	return nil
 }
 
-// ubusError es un código de estado de ubus distinto de 0.
 type ubusError struct {
 	code        int
 	obj, method string
@@ -464,7 +635,6 @@ func (e *ubusError) Error() string {
 	return fmt.Sprintf("El router devolvió el código %d en %s.%s.", e.code, e.obj, e.method)
 }
 
-// ubusMissing: sin permiso o sin ese método; el resto del router sí responde.
 func ubusMissing(err error) bool {
 	var u *ubusError
 	return errors.As(err, &u) && (u.code == 6 || u.code == 4)
@@ -494,18 +664,18 @@ func (o *openwrt) Info(ctx context.Context) (RouterInfo, error) {
 		Hostname string
 		Release  struct{ Description string }
 	}
-	// Sin permiso para system.board el router sigue conectado (la sesión ya
-	// se abrió): solo falta el modelo.
 	if err := o.call(ctx, "system", "board", nil, &b); err != nil && !ubusMissing(err) {
 		return RouterInfo{}, err
 	}
-	var i struct{ Uptime int64 }
+	var i struct{ Uptime, Localtime int64 }
 	_ = o.call(ctx, "system", "info", nil, &i)
-	return RouterInfo{Model: b.Model, Firmware: b.Release.Description, Uptime: i.Uptime, Hostname: b.Hostname}, nil
+	ri := RouterInfo{Model: b.Model, Firmware: b.Release.Description, Uptime: i.Uptime, Hostname: b.Hostname}
+	if i.Localtime > 0 {
+		ri.Clock = time.Unix(i.Localtime, 0).UTC().Format("15:04")
+	}
+	return ri, nil
 }
 
-// Leases junta las concesiones DHCP con las pistas de LuCI (getHostHints),
-// que también conocen los equipos con IP fija. Basta con que una funcione.
 func (o *openwrt) Leases(ctx context.Context) ([]RouterLease, error) {
 	var r struct {
 		Leases []struct {
@@ -523,7 +693,7 @@ func (o *openwrt) Leases(ctx context.Context) ([]RouterLease, error) {
 	}
 	byMAC := map[string]*RouterLease{}
 	var order []string
-	add := func(mac, ip, name string) {
+	add := func(mac, ip, name string, hint bool) {
 		hw, err := net.ParseMAC(mac)
 		if err != nil {
 			return
@@ -531,7 +701,7 @@ func (o *openwrt) Leases(ctx context.Context) ([]RouterLease, error) {
 		mac = strings.ToUpper(hw.String())
 		l := byMAC[mac]
 		if l == nil {
-			l = &RouterLease{MAC: mac}
+			l = &RouterLease{MAC: mac, Hint: hint}
 			byMAC[mac] = l
 			order = append(order, mac)
 		}
@@ -543,14 +713,14 @@ func (o *openwrt) Leases(ctx context.Context) ([]RouterLease, error) {
 		}
 	}
 	for _, l := range r.Leases {
-		add(l.Macaddr, l.Ipaddr, l.Hostname)
+		add(l.Macaddr, l.Ipaddr, l.Hostname, false)
 	}
 	for mac, h := range hints {
 		ip := ""
 		if len(h.IPAddrs) > 0 {
 			ip = h.IPAddrs[0]
 		}
-		add(mac, ip, h.Name)
+		add(mac, ip, h.Name, true)
 	}
 	out := make([]RouterLease, 0, len(order))
 	for _, m := range order {
@@ -559,7 +729,6 @@ func (o *openwrt) Leases(ctx context.Context) ([]RouterLease, error) {
 	return out, nil
 }
 
-// Wifi recorre las radios del router (iwinfo) y junta sus clientes asociados.
 func (o *openwrt) Wifi(ctx context.Context) ([]WifiClient, error) {
 	var devs struct {
 		Devices []string `json:"devices"`
@@ -575,8 +744,6 @@ func (o *openwrt) Wifi(ctx context.Context) ([]WifiClient, error) {
 			Frequency int    `json:"frequency"`
 		}
 		_ = o.call(ctx, "iwinfo", "info", map[string]string{"device": dev}, &info)
-		// Solo los puntos de acceso: una radio en modo cliente o malla no tiene
-		// equipos de la casa asociados.
 		if info.Mode != "" && info.Mode != "Master" {
 			continue
 		}
@@ -617,8 +784,6 @@ func bandFromMHz(f int) string {
 	return "6 GHz"
 }
 
-// Caps pregunta a rpcd qué permite la sesión (session.access está abierto a
-// cualquier sesión). Si no responde, se supone acceso completo, como root.
 func (o *openwrt) Caps(ctx context.Context) RouterCaps {
 	if o.sid == "" {
 		if err := o.login(ctx); err != nil {
@@ -653,6 +818,133 @@ func (o *openwrt) Caps(ctx context.Context) RouterCaps {
 }
 
 const owPrefix = "umbral-bloqueo-"
+const owSched = "umbral-horario-"
+
+func (o *openwrt) Networks(ctx context.Context) ([]RouterNet, error) {
+	var r struct {
+		Interface []struct {
+			Interface string `json:"interface"`
+			Up        bool   `json:"up"`
+			L3Device  string `json:"l3_device"`
+			Device    string `json:"device"`
+			IPv4      []struct {
+				Address string `json:"address"`
+				Mask    int    `json:"mask"`
+			} `json:"ipv4-address"`
+			Route []struct {
+				Target string `json:"target"`
+				Mask   int    `json:"mask"`
+			} `json:"route"`
+		} `json:"interface"`
+	}
+	if err := o.call(ctx, "network.interface", "dump", nil, &r); err != nil {
+		return nil, err
+	}
+	out := []RouterNet{}
+	for _, i := range r.Interface {
+		if i.Interface == "loopback" || len(i.IPv4) == 0 {
+			continue
+		}
+		wan := false
+		for _, rt := range i.Route {
+			if rt.Target == "0.0.0.0" && rt.Mask == 0 {
+				wan = true
+			}
+		}
+		ip := net.ParseIP(i.IPv4[0].Address)
+		if wan || ip == nil || !ip.IsPrivate() {
+			continue
+		}
+		_, n, err := net.ParseCIDR(fmt.Sprintf("%s/%d", ip, i.IPv4[0].Mask))
+		if err != nil {
+			continue
+		}
+		dev := i.L3Device
+		if dev == "" {
+			dev = i.Device
+		}
+		out = append(out, RouterNet{Name: i.Interface, VLAN: vlanFromDevice(dev), Subnet: n.String(), Up: i.Up})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out, nil
+}
+
+func vlanFromDevice(dev string) int {
+	i := strings.LastIndexByte(dev, '.')
+	if i < 0 {
+		return 0
+	}
+	n := 0
+	if _, err := fmt.Sscan(dev[i+1:], &n); err != nil || n < 1 || n > 4094 {
+		return 0
+	}
+	return n
+}
+
+func (o *openwrt) Scheduled(ctx context.Context) (map[string][]schedSeg, error) {
+	rs, err := o.rules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]schedSeg{}
+	for _, v := range rs {
+		n, _ := v["name"].(string)
+		m, _ := v["src_mac"].(string)
+		if !strings.HasPrefix(n, owSched) || m == "" {
+			continue
+		}
+		sg := schedSeg{Days: []int{}}
+		sg.Start, _ = v["start_time"].(string)
+		sg.Stop, _ = v["stop_time"].(string)
+		wd, _ := v["weekdays"].(string)
+		for _, d := range strings.Fields(wd) {
+			for i, x := range owDays {
+				if strings.EqualFold(d, x) {
+					sg.Days = append(sg.Days, i)
+				}
+			}
+		}
+		sort.Ints(sg.Days)
+		mac := strings.ToUpper(m)
+		out[mac] = append(out[mac], sg)
+	}
+	return out, nil
+}
+
+var owDays = []string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+
+func (o *openwrt) SetSchedule(ctx context.Context, mac string, ws []SchedWindow) error {
+	rs, err := o.rules(ctx)
+	if err != nil {
+		return err
+	}
+	prefix := owSched + strings.ReplaceAll(mac, ":", "") + "-"
+	changed := false
+	for sec, v := range rs {
+		if n, _ := v["name"].(string); strings.HasPrefix(n, prefix) {
+			if err := o.call(ctx, "uci", "delete", map[string]string{"config": "firewall", "section": sec}, nil); err != nil {
+				return err
+			}
+			changed = true
+		}
+	}
+	for i, sg := range splitSchedule(ws) {
+		days := make([]string, len(sg.Days))
+		for j, d := range sg.Days {
+			days[j] = owDays[d]
+		}
+		vals := map[string]any{"name": fmt.Sprintf("%s%d", prefix, i+1), "src": "*", "dest": "wan", "src_mac": mac, "proto": "all", "target": "REJECT",
+			"start_time": sg.Start, "stop_time": sg.Stop, "weekdays": strings.Join(days, " ")}
+		if err := o.call(ctx, "uci", "add", map[string]any{"config": "firewall", "type": "rule", "values": vals}, nil); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return o.apply(ctx)
+}
 
 func (o *openwrt) rules(ctx context.Context) (map[string]map[string]any, error) {
 	var r struct {
@@ -696,7 +988,7 @@ func (o *openwrt) Block(ctx context.Context, mac string) error {
 	if b, err := o.Blocked(ctx); err == nil && contains(b, mac) {
 		return nil
 	}
-	vals := map[string]any{"name": owPrefix + strings.ReplaceAll(mac, ":", ""), "src": "lan", "dest": "wan", "src_mac": mac, "proto": "all", "target": "REJECT"}
+	vals := map[string]any{"name": owPrefix + strings.ReplaceAll(mac, ":", ""), "src": "*", "dest": "wan", "src_mac": mac, "proto": "all", "target": "REJECT"}
 	if err := o.call(ctx, "uci", "add", map[string]any{"config": "firewall", "type": "rule", "values": vals}, nil); err != nil {
 		return err
 	}
@@ -737,6 +1029,116 @@ type mikrotik struct {
 }
 
 const mtComment = "umbral-bloqueo"
+const mtSched = "umbral-horario"
+
+func (m *mikrotik) Networks(ctx context.Context) ([]RouterNet, error) {
+	var addrs []map[string]string
+	if err := m.do(ctx, "GET", "/ip/address", nil, &addrs); err != nil {
+		return nil, err
+	}
+	var vl []map[string]string
+	_ = m.do(ctx, "GET", "/interface/vlan", nil, &vl)
+	ids := map[string]int{}
+	for _, v := range vl {
+		var n int
+		if _, err := fmt.Sscan(v["vlan-id"], &n); err == nil {
+			ids[v["name"]] = n
+		}
+	}
+	out := []RouterNet{}
+	for _, a := range addrs {
+		ip, n, err := net.ParseCIDR(a["address"])
+		if err != nil || ip.To4() == nil || !ip.IsPrivate() || a["disabled"] == "true" || a["dynamic"] == "true" {
+			continue
+		}
+		out = append(out, RouterNet{Name: a["interface"], VLAN: ids[a["interface"]], Subnet: n.String(), Up: a["invalid"] != "true"})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (m *mikrotik) Scheduled(ctx context.Context) (map[string][]schedSeg, error) {
+	fs, err := m.filters(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]schedSeg{}
+	for _, f := range fs {
+		if f["comment"] != mtSched || f["src-mac-address"] == "" {
+			continue
+		}
+		parts := strings.Split(f["time"], ",")
+		sg := schedSeg{Days: []int{}}
+		if se := strings.SplitN(parts[0], "-", 2); len(se) == 2 {
+			sg.Start, sg.Stop = rosClock(se[0]), rosClock(se[1])
+		}
+		for _, d := range parts[1:] {
+			for i, x := range mtDays {
+				if strings.TrimSpace(d) == x {
+					sg.Days = append(sg.Days, i)
+				}
+			}
+		}
+		sort.Ints(sg.Days)
+		mac := strings.ToUpper(f["src-mac-address"])
+		out[mac] = append(out[mac], sg)
+	}
+	return out, nil
+}
+
+func rosClock(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, ":") {
+		return s
+	}
+	t := parseROSDuration(s)
+	return fmt.Sprintf("%02d:%02d:%02d", t/3600, t/60%60, t%60)
+}
+
+var mtDays = []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
+
+func (m *mikrotik) SetSchedule(ctx context.Context, mac string, ws []SchedWindow) error {
+	fs, err := m.filters(ctx)
+	if err != nil {
+		return err
+	}
+	for _, f := range fs {
+		if f["comment"] == mtSched && strings.EqualFold(f["src-mac-address"], mac) {
+			if err := m.do(ctx, "DELETE", "/ip/firewall/filter/"+url.PathEscape(f[".id"]), nil, nil); err != nil {
+				return err
+			}
+		}
+	}
+	segs := splitSchedule(ws)
+	if len(segs) == 0 {
+		return nil
+	}
+	if fs, err = m.filters(ctx); err != nil {
+		return err
+	}
+	first := ""
+	for _, f := range fs {
+		if f["chain"] == "forward" && f[".id"] != "" {
+			first = f[".id"]
+			break
+		}
+	}
+	for _, sg := range segs {
+		days := make([]string, len(sg.Days))
+		for j, d := range sg.Days {
+			days[j] = mtDays[d]
+		}
+		rule := map[string]string{"chain": "forward", "src-mac-address": mac, "action": "drop", "comment": mtSched,
+			"time": sg.Start + "-" + sg.Stop + "," + strings.Join(days, ",")}
+		if first != "" {
+			rule["place-before"] = first
+		}
+		if err := m.do(ctx, "PUT", "/ip/firewall/filter", rule, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (m *mikrotik) do(ctx context.Context, method, path string, body any, out any) error {
 	var rd io.Reader
@@ -775,9 +1177,13 @@ func (m *mikrotik) Info(ctx context.Context) (RouterInfo, error) {
 	if err := m.do(ctx, "GET", "/system/resource", nil, &r); err != nil {
 		return RouterInfo{}, err
 	}
-	var id map[string]string
+	var id, clk map[string]string
 	_ = m.do(ctx, "GET", "/system/identity", nil, &id)
-	return RouterInfo{Model: r["board-name"], Firmware: "RouterOS " + r["version"], Uptime: parseROSDuration(r["uptime"]), Hostname: id["name"]}, nil
+	ri := RouterInfo{Model: r["board-name"], Firmware: "RouterOS " + r["version"], Uptime: parseROSDuration(r["uptime"]), Hostname: id["name"]}
+	if m.do(ctx, "GET", "/system/clock", nil, &clk) == nil && len(clk["time"]) >= 5 {
+		ri.Clock = clk["time"][:5]
+	}
+	return ri, nil
 }
 
 // parseROSDuration convierte «1w2d3h4m5s» en segundos.
@@ -811,8 +1217,6 @@ func (m *mikrotik) Leases(ctx context.Context) ([]RouterLease, error) {
 	return out, nil
 }
 
-// Wifi lee la tabla de registro del paquete Wi-Fi que tenga el router: wifi
-// (RouterOS 7.13+), wifiwave2 (7.1 a 7.12) o wireless (el clásico).
 func (m *mikrotik) Wifi(ctx context.Context) ([]WifiClient, error) {
 	var lastErr error
 	for _, p := range []string{"/interface/wifi/registration-table", "/interface/wifiwave2/registration-table", "/interface/wireless/registration-table"} {
@@ -826,7 +1230,7 @@ func (m *mikrotik) Wifi(ctx context.Context) ([]WifiClient, error) {
 			w := WifiClient{MAC: strings.ToUpper(c["mac-address"]), Band: rosBand(c["band"])}
 			sig := c["signal"]
 			if sig == "" {
-				sig = c["signal-strength"] // wireless: «-52» o «-52@6Mbps»
+				sig = c["signal-strength"]
 			}
 			if i := strings.IndexByte(sig, '@'); i >= 0 {
 				sig = sig[:i]
@@ -842,7 +1246,6 @@ func (m *mikrotik) Wifi(ctx context.Context) ([]WifiClient, error) {
 	return nil, lastErr
 }
 
-// rosBand convierte «5ghz-ax» en «5 GHz».
 func rosBand(b string) string {
 	switch {
 	case strings.HasPrefix(b, "2ghz"):
@@ -855,8 +1258,6 @@ func rosBand(b string) string {
 	return ""
 }
 
-// Caps mira las políticas del grupo del usuario. Si no se pueden leer, se
-// supone acceso completo.
 func (m *mikrotik) Caps(ctx context.Context) RouterCaps {
 	full := RouterCaps{Block: true, Reboot: true}
 	var us []map[string]string

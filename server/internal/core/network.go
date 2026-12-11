@@ -121,10 +121,11 @@ type NetDevice struct {
 	LastSeen   time.Time `json:"lastSeen"`
 	Registered *string   `json:"registered"`
 	Blocked    bool      `json:"blocked"` // sin Internet por una regla del router
-	// Del router, si deja leer sus clientes Wi-Fi: el equipo está asociado ahora.
-	Link   string `json:"link,omitempty"` // "wifi"
-	Band   string `json:"band,omitempty"`
-	Signal *int   `json:"signal,omitempty"`
+	Link       string    `json:"link,omitempty"`
+	Band       string    `json:"band,omitempty"`
+	Signal     *int      `json:"signal,omitempty"`
+	Net        string    `json:"net,omitempty"`
+	Unverified bool      `json:"unverified,omitempty"`
 }
 
 type NetworkState struct {
@@ -136,15 +137,12 @@ type NetworkState struct {
 }
 
 type Scanner struct {
-	mu    sync.Mutex
-	known map[string]*NetDevice // por MAC
-	state NetworkState
-	file  jsonFile[map[string]*NetDevice]
-	oui   *ouiDB
-	// Los que respondieron al último escaneo ARP.
-	arp map[string]bool
-	// Del router (si tiene integración): nombres, IP, clientes Wi-Fi y
-	// equipos bloqueados.
+	mu      sync.Mutex
+	known   map[string]*NetDevice // por MAC
+	state   NetworkState
+	file    jsonFile[map[string]*NetDevice]
+	oui     *ouiDB
+	arp     map[string]bool
 	rt      RouterData
 	blocked map[string]bool
 }
@@ -246,7 +244,7 @@ func (s *Scanner) Scan(cfg Config) error {
 	}
 	// Olvida los equipos que no se ven desde hace 30 días.
 	for mac, d := range s.known {
-		if now.Sub(d.LastSeen) > 30*24*time.Hour {
+		if now.Sub(d.LastSeen) > 30*24*time.Hour && !s.rt.Leased[mac] {
 			delete(s.known, mac)
 		}
 	}
@@ -263,10 +261,9 @@ func (s *Scanner) Scan(cfg Config) error {
 	return nil
 }
 
-// rebuildLocked rehace la lista: en línea es haber respondido al último
-// escaneo o, si el router lo dice, estar asociado ahora a su Wi-Fi (los
-// móviles en reposo a menudo no responden al ARP).
 func (s *Scanner) rebuildLocked(cfg Config) {
+	_, srvNet, _ := net.ParseCIDR(s.state.Subnet)
+	nets := routerNets(s.rt.Nets)
 	devs := make([]NetDevice, 0, len(s.known))
 	srvMAC := ""
 	if ifc, err := net.InterfaceByName(s.state.Iface); err == nil {
@@ -282,6 +279,16 @@ func (s *Scanner) rebuildLocked(cfg Config) {
 		c.Link, c.Band, c.Signal = "", "", nil
 		if wifi {
 			c.Link, c.Band, c.Signal = "wifi", w.Band, w.Signal
+		}
+		c.Net, c.Unverified = "", false
+		if ip := net.ParseIP(c.IP); ip != nil {
+			for _, n := range nets {
+				if n.Contains(ip) {
+					c.Net = s.rt.Nets[n.i].Name
+					break
+				}
+			}
+			c.Unverified = !c.Online && srvNet != nil && !srvNet.Contains(ip)
 		}
 		c.Registered = nil
 		if mac == srvMAC {
@@ -310,9 +317,21 @@ func (s *Scanner) rebuildLocked(cfg Config) {
 	s.state.Devices = devs
 }
 
-// SetRouter recibe lo que sabe el router. Un equipo asociado a su Wi-Fi que
-// el escaneo aún no conoce se añade a la lista con la IP y el nombre que da
-// el router.
+type routerNet struct {
+	*net.IPNet
+	i int
+}
+
+func routerNets(ns []RouterNet) []routerNet {
+	var out []routerNet
+	for i, n := range ns {
+		if _, x, err := net.ParseCIDR(n.Subnet); err == nil {
+			out = append(out, routerNet{x, i})
+		}
+	}
+	return out
+}
+
 func (s *Scanner) SetRouter(cfg Config, d RouterData) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -322,13 +341,23 @@ func (s *Scanner) SetRouter(cfg Config, d RouterData) {
 	}
 	now, added := time.Now(), false
 	_, subnet, _ := net.ParseCIDR(s.state.Subnet)
-	// Solo cuentan los clientes Wi-Fi de esta red: una Wi-Fi de invitados usa
-	// otra subred. Sin IP conocida, solo si el escaneo ya conocía el equipo.
+	nets := routerNets(d.Nets)
+	local := func(ip net.IP) bool {
+		if subnet != nil && subnet.Contains(ip) {
+			return true
+		}
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
 	wifi := map[string]WifiClient{}
 	for mac, w := range d.Wifi {
 		ip := net.ParseIP(d.IPs[mac])
 		k := s.known[mac]
-		if ip != nil && (subnet == nil || !subnet.Contains(ip)) || ip == nil && k == nil {
+		if ip != nil && !local(ip) || ip == nil && k == nil {
 			continue
 		}
 		if k == nil {
@@ -341,6 +370,19 @@ func (s *Scanner) SetRouter(cfg Config, d RouterData) {
 		if ip != nil && !s.arp[mac] {
 			k.IP = ip.String()
 		}
+	}
+	for mac := range d.Leased {
+		ip := net.ParseIP(d.IPs[mac])
+		if ip == nil || subnet == nil || subnet.Contains(ip) || !local(ip) {
+			continue
+		}
+		k := s.known[mac]
+		if k == nil {
+			k = &NetDevice{MAC: mac, FirstSeen: now, LastSeen: now}
+			s.known[mac] = k
+			added = true
+		}
+		k.IP = ip.String()
 	}
 	d.Wifi = wifi
 	s.rt = d

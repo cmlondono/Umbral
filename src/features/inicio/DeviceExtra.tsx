@@ -21,7 +21,7 @@ export function DeviceExtra({ v, blocked }: { v: NetDevice; blocked: string }) {
       </div>
       <div className="ag-list" style={{ marginTop: 14 }}>
         <div className="ag-item"><button className="btn" onClick={() => { set({ drawer: null }); nav('network'); }}>Ver en Red</button></div>
-        <div className="ag-item"><button className="btn btn-quiet btn-danger" onClick={remove} disabled={!!blocked}>Quitar del mapa</button></div>
+        {v.pinned && <div className="ag-item"><button className="btn btn-quiet btn-danger" onClick={remove} disabled={!!blocked}>Quitar del mapa</button></div>}
       </div>
     </div>
   );

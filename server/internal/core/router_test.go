@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -29,9 +30,6 @@ func newTestServer(h http.Handler) *testServer {
 func (s *testServer) Close()               { _ = s.l.Close() }
 func (s *testServer) Client() *http.Client { return &http.Client{} }
 
-// Simulador mínimo de ubus de OpenWrt: sesión, board, info, leases, pistas,
-// iwinfo y uci. El usuario «root» puede todo; «lector» solo lee los equipos,
-// como un usuario de solo lectura creado con su ACL.
 func fakeOpenWrt(t *testing.T) (*testServer, *map[string]map[string]any) {
 	var mu sync.Mutex
 	rules := map[string]map[string]any{"cfg01": {"name": "Allow-Ping", "src": "wan"}}
@@ -101,13 +99,20 @@ func fakeOpenWrt(t *testing.T) (*testServer, *map[string]map[string]any) {
 				"phy1-ap0":  {{"mac": "AA:BB:CC:DD:EE:01", "signal": -48}},
 				"phy1-sta0": {{"mac": "11:22:33:44:55:66", "signal": -70}},
 			}[a["device"]]})
+		case "network.interface.dump":
+			reply(0, map[string]any{"interface": []map[string]any{
+				{"interface": "loopback", "up": true, "l3_device": "lo", "ipv4-address": []map[string]any{{"address": "127.0.0.1", "mask": 8}}},
+				{"interface": "lan", "up": true, "l3_device": "br-lan", "ipv4-address": []map[string]any{{"address": "192.168.1.1", "mask": 24}}},
+				{"interface": "iot", "up": true, "l3_device": "br-lan.20", "ipv4-address": []map[string]any{{"address": "192.168.20.1", "mask": 24}}},
+				{"interface": "wan", "up": true, "l3_device": "eth1", "ipv4-address": []map[string]any{{"address": "10.0.0.2", "mask": 24}}, "route": []map[string]any{{"target": "0.0.0.0", "mask": 0}}},
+			}})
 		case "uci.get":
 			reply(0, map[string]any{"values": rules})
 		case "uci.add":
 			var a struct{ Values map[string]any }
 			_ = json.Unmarshal(req.Params[3], &a)
 			n++
-			rules["cfgx"+string(rune('0'+n))] = a.Values
+			rules[fmt.Sprintf("cfgx%d", n)] = a.Values
 			reply(0, map[string]string{"section": "cfgx"})
 		case "uci.delete":
 			var a map[string]string
@@ -136,8 +141,6 @@ func TestOpenWrtDriver(t *testing.T) {
 	if err != nil || info.Model != "GL.iNet GL-MT6000" || info.Uptime != 3600 {
 		t.Fatalf("info = %+v, %v", info, err)
 	}
-	// El nombre del DHCP manda sobre la pista; la impresora de IP fija solo
-	// está en las pistas.
 	ls, err := o.Leases(ctx)
 	if err != nil || len(ls) != 2 || ls[0].MAC != "AA:BB:CC:DD:EE:01" || ls[0].Name != "portatil" || ls[1].Name != "impresora" || ls[1].IP != "192.168.1.9" {
 		t.Fatalf("leases = %+v, %v", ls, err)
@@ -165,7 +168,6 @@ func TestOpenWrtReadOnly(t *testing.T) {
 	defer srv.Close()
 	ctx := context.Background()
 	o := &openwrt{base: srv.URL, user: "lector", pass: "secreta", hc: srv.Client()}
-	// Sin permiso para system.board sigue conectado, sin modelo.
 	if info, err := o.Info(ctx); err != nil || info.Model != "" {
 		t.Fatalf("info = %+v, %v", info, err)
 	}
@@ -243,8 +245,8 @@ func TestScannerRouterWifi(t *testing.T) {
 		Wifi: map[string]WifiClient{
 			"AA:00:00:00:00:01": {MAC: "AA:00:00:00:00:01", Band: "5 GHz", Signal: &sig},
 			"AA:00:00:00:00:02": {MAC: "AA:00:00:00:00:02", Band: "2,4 GHz"},
-			"AA:00:00:00:00:03": {MAC: "AA:00:00:00:00:03"}, // Wi-Fi de invitados
-			"AA:00:00:00:00:04": {MAC: "AA:00:00:00:00:04"}, // sin IP y desconocido
+			"AA:00:00:00:00:03": {MAC: "AA:00:00:00:00:03"},
+			"AA:00:00:00:00:04": {MAC: "AA:00:00:00:00:04"},
 		},
 	})
 	devs := s.State().Devices
@@ -262,12 +264,124 @@ func TestScannerRouterWifi(t *testing.T) {
 	if !b.Online || b.Name != "movil" || b.IP != "192.168.1.30" || b.Link != "wifi" {
 		t.Fatalf("nuevo por Wi-Fi = %+v", b)
 	}
-	// Cuando se desasocia y no responde al ARP, deja de estar en línea.
 	s.SetRouter(Config{}, RouterData{})
 	for _, d := range s.State().Devices {
 		if d.Online || d.Link != "" {
 			t.Fatalf("tras salir del Wi-Fi = %+v", d)
 		}
+	}
+}
+
+func TestSplitSchedule(t *testing.T) {
+	got := splitSchedule([]SchedWindow{{Start: "22:00", Stop: "07:00", Days: []int{5, 0}}})
+	want := []schedSeg{{"22:00:00", "23:59:59", []int{0, 5}}, {"00:00:00", "07:00:00", []int{1, 6}}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("partido = %v", got)
+	}
+	if got := splitSchedule([]SchedWindow{{Start: "23:00", Stop: "00:00", Days: []int{1}}}); len(got) != 1 {
+		t.Fatalf("hasta las 00:00 = %v", got)
+	}
+	for _, bad := range [][]SchedWindow{{{Start: "7:00", Stop: "08:00", Days: []int{1}}}, {{Start: "08:00", Stop: "08:00", Days: []int{1}}}, {{Start: "08:00", Stop: "09:00"}}, {{Start: "08:00", Stop: "09:00", Days: []int{7}}}} {
+		if ValidSchedule(bad) == nil {
+			t.Fatalf("horario no válido aceptado: %+v", bad)
+		}
+	}
+	if SchedText([]SchedWindow{{Start: "22:00", Stop: "07:00", Days: []int{0, 1, 5}}}) != "22:00–07:00 L V D" {
+		t.Fatalf("texto = %q", SchedText([]SchedWindow{{Start: "22:00", Stop: "07:00", Days: []int{0, 1, 5}}}))
+	}
+	if rosClock("22h") != "22:00:00" || rosClock("23h59m59s") != "23:59:59" || rosClock("0s") != "00:00:00" || rosClock("07:00:00") != "07:00:00" {
+		t.Fatal("rosClock")
+	}
+}
+
+func TestOpenWrtNetworksAndSchedule(t *testing.T) {
+	srv, rules := fakeOpenWrt(t)
+	defer srv.Close()
+	ctx := context.Background()
+	o := &openwrt{base: srv.URL, user: "root", pass: "secreta", hc: srv.Client()}
+	ns, err := o.Networks(ctx)
+	if err != nil || len(ns) != 2 || ns[0].Name != "iot" || ns[0].VLAN != 20 || ns[0].Subnet != "192.168.20.0/24" || ns[1].Name != "lan" || ns[1].VLAN != 0 {
+		t.Fatalf("redes = %+v, %v", ns, err)
+	}
+
+	r := newRouter(t.TempDir())
+	r.sec.Password = "secreta"
+	cfg := RouterConfig{Kind: "openwrt", URL: srv.URL, User: "root"}
+	ws := []SchedWindow{{Start: "22:00", Stop: "07:00", Days: []int{1, 2, 3, 4, 5}}}
+	if err := r.SetSchedule(cfg, "aa:bb:cc:dd:ee:01", ws); err != nil {
+		t.Fatal(err)
+	}
+	st := r.State()
+	if !st.SchedRead || len(st.SchedApplied) != 1 || st.SchedApplied[0] != "AA:BB:CC:DD:EE:01" || len(st.SchedDiffer) != 0 {
+		t.Fatalf("tras guardar = %+v", st)
+	}
+	count := 0
+	for _, v := range *rules {
+		if n, _ := v["name"].(string); strings.HasPrefix(n, owSched) {
+			count++
+			if v["src"] != "*" || v["dest"] != "wan" || v["target"] != "REJECT" {
+				t.Fatalf("regla = %v", v)
+			}
+		}
+	}
+	if count != 2 {
+		t.Fatalf("reglas de horario = %d", count)
+	}
+	for _, v := range *rules {
+		if v["stop_time"] == "07:00:00" {
+			v["stop_time"] = "08:00:00"
+		}
+	}
+	r.Refresh(cfg)
+	if st := r.State(); len(st.SchedApplied) != 0 || len(st.SchedDiffer) != 1 {
+		t.Fatalf("regla cambiada = %+v", st)
+	}
+	(*rules)["ajena"] = map[string]any{"name": owSched + "AABBCCDDEE05-1", "src_mac": "AA:BB:CC:DD:EE:05", "start_time": "10:00:00", "stop_time": "11:00:00", "weekdays": "Mon"}
+	r.Refresh(cfg)
+	if st := r.State(); len(st.SchedDiffer) != 2 {
+		t.Fatalf("regla ajena = %+v", st)
+	}
+	if err := r.SetSchedule(cfg, "AA:BB:CC:DD:EE:01", nil); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.State(); len(st.Schedules) != 0 || len(st.SchedDiffer) != 1 || st.SchedDiffer[0] != "AA:BB:CC:DD:EE:05" {
+		t.Fatalf("tras quitar = %+v", st)
+	}
+	ro := newRouter(t.TempDir())
+	ro.sec.Password = "secreta"
+	if err := ro.SetSchedule(RouterConfig{Kind: "openwrt", URL: srv.URL, User: "lector"}, "AA:BB:CC:DD:EE:01", ws); err == nil || !strings.Contains(err.Error(), "permiso") {
+		t.Fatalf("solo lectura: %v", err)
+	}
+}
+
+func TestScannerRouterVLANs(t *testing.T) {
+	dir := t.TempDir()
+	s := NewScanner(dir+"/red.json", dir)
+	s.state.Subnet = "192.168.1.0/24"
+	s.arp = map[string]bool{"AA:00:00:00:00:01": true}
+	now := time.Now()
+	s.known["AA:00:00:00:00:01"] = &NetDevice{MAC: "AA:00:00:00:00:01", IP: "192.168.1.20", FirstSeen: now, LastSeen: now}
+	s.SetRouter(Config{}, RouterData{
+		Nets:   []RouterNet{{Name: "iot", VLAN: 20, Subnet: "192.168.20.0/24"}, {Name: "lan", Subnet: "192.168.1.0/24"}},
+		IPs:    map[string]string{"AA:00:00:00:00:01": "192.168.1.20", "AA:00:00:00:00:02": "192.168.20.31", "AA:00:00:00:00:03": "192.168.20.40", "AA:00:00:00:00:04": "192.168.1.50", "AA:00:00:00:00:05": "172.16.0.9"},
+		Leased: map[string]bool{"AA:00:00:00:00:02": true, "AA:00:00:00:00:03": true, "AA:00:00:00:00:04": true, "AA:00:00:00:00:05": true},
+		Wifi:   map[string]WifiClient{"AA:00:00:00:00:02": {MAC: "AA:00:00:00:00:02", Band: "2,4 GHz"}},
+	})
+	by := map[string]NetDevice{}
+	for _, d := range s.State().Devices {
+		by[d.MAC] = d
+	}
+	if len(by) != 3 {
+		t.Fatalf("dispositivos = %+v", by)
+	}
+	if d := by["AA:00:00:00:00:01"]; !d.Online || d.Net != "lan" || d.Unverified {
+		t.Fatalf("01 = %+v", d)
+	}
+	if d := by["AA:00:00:00:00:02"]; !d.Online || d.Net != "iot" || d.Link != "wifi" || d.Unverified {
+		t.Fatalf("02 = %+v", d)
+	}
+	if d := by["AA:00:00:00:00:03"]; d.Online || d.Net != "iot" || !d.Unverified {
+		t.Fatalf("03 = %+v", d)
 	}
 }
 
@@ -327,7 +441,6 @@ func TestMikrotikDriver(t *testing.T) {
 	if ls, _ := m.Leases(ctx); len(ls) != 1 || ls[0].Name != "tele" {
 		t.Fatalf("leases = %+v", ls)
 	}
-	// Sin el paquete wifi ni wifiwave2, lee el clásico wireless.
 	if ws, err := m.Wifi(ctx); err != nil || len(ws) != 1 || ws[0].Signal == nil || *ws[0].Signal != -61 {
 		t.Fatalf("wifi = %+v, %v", ws, err)
 	}

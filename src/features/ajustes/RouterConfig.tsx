@@ -27,8 +27,6 @@ const GUIDE: Record<'openwrt' | 'mikrotik', { url: string; user: string; steps: 
   },
 };
 
-/* Usuario de solo lectura en OpenWrt: un grupo de permisos (ACL) con lo que
- * Umbral lee y un usuario de rpcd con su propia contraseña. */
 const OPENWRT_READONLY = `cat > /usr/share/rpcd/acl.d/umbral.json <<'EOF'
 {
   "umbral": {
@@ -36,6 +34,7 @@ const OPENWRT_READONLY = `cat > /usr/share/rpcd/acl.d/umbral.json <<'EOF'
     "read": {
       "ubus": {
         "system": ["board", "info"],
+        "network.interface": ["dump"],
         "luci-rpc": ["getDHCPLeases", "getHostHints"],
         "iwinfo": ["devices", "info", "assoclist"],
         "uci": ["get"]
@@ -52,7 +51,6 @@ uci add_list rpcd.@login[-1].read='umbral'
 uci commit rpcd
 /etc/init.d/rpcd restart`;
 
-/** «quitar Internet a un equipo y reiniciar el router», o vacío. */
 function capsText(c: RouterCaps, yes: boolean) {
   return [c.block === yes && 'quitar Internet a un equipo', c.reboot === yes && 'reiniciar el router'].filter(Boolean).join(yes ? ' y ' : ' ni ');
 }
@@ -65,9 +63,6 @@ function testText(t: RouterTest) {
     (cannot ? ' Con este usuario no podrás ' + cannot + '.' : '') + (t.wifi < 0 ? ' Este usuario no puede leer los clientes Wi-Fi.' : '') + ' Ya puedes guardar.';
 }
 
-/* Integración con el router: solo los que tienen API (OpenWrt y MikroTik).
- * Si no hay ninguna, se busca en la puerta de enlace para proponerla.
- * La contraseña se guarda en el servidor y nunca vuelve al navegador. */
 export function RouterSettings({ d }: { d: Derived }) {
   const saved = d.s.config.router;
   const rs = d.s.router;
@@ -109,7 +104,7 @@ export function RouterSettings({ d }: { d: Derived }) {
     setBusy(false);
   };
   const remove = () => confirmModal({
-    title: '¿Quitar la integración con el router?', body: 'Umbral dejará de leerlo y olvidará su contraseña. Los equipos que tengas bloqueados seguirán bloqueados en el router hasta que los desbloquees desde él.',
+    title: '¿Quitar la integración con el router?', body: 'Umbral dejará de leerlo y olvidará su contraseña. Los equipos bloqueados y los horarios sin Internet seguirán en el router hasta que los quites desde él.',
     confirmLabel: 'Quitar integración', confirmCls: 'btn btn-danger-solid',
     onConfirm: async () => { try { accept(await adapter().saveRouter({ kind: '', url: '', user: '', insecure: false })); setF({ kind: '', url: '', user: '', insecure: false }); toast({ tone: 'ok', title: 'Integración quitada', body: 'La contraseña del router se ha borrado del servidor.' }); } catch (e) { setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }); } },
   });

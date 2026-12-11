@@ -1,4 +1,4 @@
-import type { AccessEvent, AuthStatus, Backups, RouterConfig, RouterDetect, RouterTest, CatalogApp, Config, ContainerDetails, DeploySpec, DockerDisk, History, HookURLs, Job, LivePoint, LogLine, Range, Rule, Session, Snapshot } from './types';
+import type { AccessEvent, AuthStatus, Backups, RouterConfig, RouterDetect, RouterTest, SchedWindow, CatalogApp, Config, ContainerDetails, DeploySpec, DockerDisk, History, HookURLs, Job, LivePoint, LogLine, Range, Rule, Session, Snapshot } from './types';
 
 /* Interfaz única entre el panel y el servidor. La implementación real habla
  * con el servicio de Umbral (Go) en el mismo origen. */
@@ -33,6 +33,7 @@ export interface Adapter {
   testRouter(c: RouterConfig, password?: string): Promise<RouterTest>;
   saveRouter(c: RouterConfig, password?: string): Promise<Snapshot>;
   routerOp(op: 'block' | 'unblock' | 'reboot', mac?: string): Promise<Snapshot>;
+  setSchedule(mac: string, windows: SchedWindow[]): Promise<Snapshot>;
   publish(port: number, local: number, label: string): Promise<Snapshot>;
   unpublish(port: number, label: string): Promise<Snapshot>;
   backups(): Promise<Backups>;
@@ -132,6 +133,7 @@ export const httpAdapter: Adapter = {
   testRouter: (c, password) => call('POST', '/api/router/test', { ...c, ...(password !== undefined ? { password } : {}) }),
   saveRouter: (c, password) => call('PUT', '/api/router', { ...c, ...(password !== undefined ? { password } : {}) }),
   routerOp: (op, mac) => call('POST', '/api/router/' + op, { mac: mac || '', confirm: true }),
+  setSchedule: (mac, windows) => call('PUT', '/api/router/schedule', { mac, windows, confirm: true }),
   publish: (port, local, label) => call('POST', '/api/tailscale/serve', { port, local, label }),
   unpublish: (port, label) => call('POST', `/api/tailscale/serve/${port}/off`, { confirm: true, label }),
   backups: () => call('GET', '/api/backups'),
