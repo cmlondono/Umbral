@@ -36,8 +36,9 @@ Es un único programa de unos 9 MB que gasta alrededor de 15 MB de RAM. No usa b
   - Pueden avisarte al móvil con ntfy.
 - **App en el móvil**: se instala en la pantalla de inicio del iPhone o Android y se abre a pantalla completa.
 - **Seguridad**:
-  - solo accesible desde tu red local y Tailscale;
-  - contraseña y verificación en dos pasos (TOTP) opcional;
+  - solo accesible desde las redes que elijas (por defecto, la del servidor y Tailscale); los contenedores de Docker nunca;
+  - contraseña con bloqueo tras 5 intentos fallidos, por equipo y por usuario;
+  - verificación en dos pasos (TOTP), obligatoria para lo que da control total del servidor: desplegar con Compose, cambiar la carpeta de datos o las redes con acceso, y el disco de copias;
   - registro de accesos.
 
 ## Capturas
@@ -182,7 +183,7 @@ npm run dev                         # http://localhost:5173, con un servidor sim
 - Al subir una etiqueta, se publica una versión con los paquetes listos para instalar (`publicar.yml`):
 
   ```sh
-  git tag v1.2.0 && git push origin v1.2.0
+  git tag -a v1.3.0 -F notas.md && git push origin v1.3.0
   ```
 
 **Documentación:**

@@ -1,4 +1,4 @@
-# Al subir una etiqueta de versión (git tag v1.2.0 && git push origin v1.2.0)
+# Al subir una etiqueta de versión (git tag -a v1.3.0 -F notas.md && git push origin v1.3.0)
 # compila Umbral para amd64 y arm64 y publica una versión en GitHub con un
 # paquete listo para instalar: se descomprime y se ejecuta sudo sh instalar.sh.
 name: Publicar versión
@@ -47,8 +47,7 @@ jobs:
             (cd server && GOOS=linux GOARCH=$ARCH CGO_ENABLED=0 go build -trimpath \
               -ldflags "-s -w -X umbral/server/internal/core.Version=$VERSION" \
               -o "../$DIR/umbral-linux-$ARCH" .)
-            cp deploy/instalar.sh deploy/umbral.service deploy/umbral-sistema.service \
-               deploy/umbral-sistema.timer deploy/umbral-sistema.path LICENSE "$DIR/"
+            cp deploy/instalar.sh deploy/*.service deploy/*.timer deploy/*.path LICENSE "$DIR/"
             tar -czf "paquetes/$DIR.tar.gz" "$DIR"
           done
           (cd paquetes && sha256sum *.tar.gz > SHA256SUMS)
@@ -57,6 +56,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format="%(contents)" "$GITHUB_REF_NAME" > notas.md
+          if [ -s notas.md ]; then NOTAS="--notes-file notas.md"; else NOTAS="--generate-notes"; fi
           gh release create "$GITHUB_REF_NAME" paquetes/* \
             --title "Umbral ${GITHUB_REF_NAME#v}" \
-            --generate-notes
+            $NOTAS

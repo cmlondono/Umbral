@@ -522,7 +522,7 @@ type PanelInfo struct {
 }
 
 // Version la fija la compilación de las versiones publicadas (-ldflags "-X ...core.Version=v1.2.3").
-var Version = "1.2.0"
+var Version = "1.3.0"
 
 func panelInfo(started time.Time, dataDir, listen string) PanelInfo {
 	var m runtime.MemStats

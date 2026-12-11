@@ -120,7 +120,7 @@ const snap: Snapshot = {
     { target: 'app:nextcloud', from: minsAgo(3 * 1440 + 200), to: minsAgo(3 * 1440 + 182) },
     { target: 'nextcloud', from: minsAgo(3 * 1440 + 199), to: minsAgo(3 * 1440 + 185) },
   ],
-  panel: { version: '1.2.0', memMB: 14, uptimeSec: 3600 * 5, dataDir: '/var/lib/umbral', port: 8420, allowNets: ['127.0.0.0/8', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'], lan: '192.168.1.0/24' },
+  panel: { version: '1.3.0', memMB: 14, uptimeSec: 3600 * 5, dataDir: '/var/lib/umbral', port: 8420, allowNets: ['127.0.0.0/8', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'], lan: '192.168.1.0/24' },
 };
 if (q.has('mantenimiento')) Object.assign(snap.nextcloud, { httpStatus: 503, maintenance: true });
 
